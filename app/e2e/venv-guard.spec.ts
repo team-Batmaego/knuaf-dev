@@ -403,7 +403,9 @@ test('I-02 실제 실행: 고른 앱 환경 python 은 대상 prefix 로 돌고 
     const py = h.python as unknown as Api
     const root = py.depsRoot() as string, key = py.depsEnvKey(null) as string, env = join(root, key)
     const make = (dir: string): void => {
-      const run = spawnSync(base, ['-m', 'venv', '--without-pip', dir], { encoding: 'utf8', timeout: 60_000 })
+      const run = spawnSync(base, ['-m', 'venv', '--without-pip', dir], {
+        encoding: 'utf8', timeout: 60_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+      })
       expect(run.status, run.stderr).toBe(0)
     }
     const foreign = join(h.root, '.venv')
@@ -440,7 +442,9 @@ test('I-02 실제 실행: 고른 앱 환경 python 은 대상 prefix 로 돌고 
     // 미끼가 살아 있음을 확인한다(검사가 헛돌지 않게): 폴더 .venv 를 일부러 띄우면 표시가 남는다.
     const planted = (h.depsEnv as unknown as Api).envPython(foreign)
     ok(typeof planted === 'string' && isAbsolute(planted), `Expected the test venv interpreter under ${foreign}`)
-    const control = spawnSync(planted, ['-c', 'pass'], { cwd: h.dir, encoding: 'utf8', timeout: 20_000 })
+    const control = spawnSync(planted, ['-c', 'pass'], {
+      cwd: h.dir, encoding: 'utf8', timeout: 20_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+    })
     const controlInfo = `Positive control (${planted}): status=${control.status}, signal=${control.signal}, error=${control.error?.message ?? 'none'}\nstderr: ${control.stderr ?? ''}`
     expect(control.status, controlInfo).toBe(0)
     expect(existsSync(h.marker), controlInfo).toBe(true)
