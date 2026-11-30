@@ -386,7 +386,7 @@ function installDeps(state: Extract<SpecState, { kind: 'ok' }>, signal: AbortSig
     listEntries: (archive) => listArchiveEntries(archive, signal),
     smoke,
     signal,
-    onCleanupError: (stage, error) => diag(`kordoc cleanup ${stage} failed: ${codeOf(error)}`),
+    onCleanupError: (stage, error) => deferKordocCleanup(stage, error),
     onEvent
   }
 }
@@ -397,6 +397,12 @@ let startTimer: ReturnType<typeof setTimeout> | null = null
 let startupWork: Promise<void> | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 let startWorkDone = false
+let cleanupDeferred = false
+
+function deferKordocCleanup(stage: 'archive' | 'partial' | 'startup', error: unknown): void {
+  cleanupDeferred = true
+  diag(`kordoc cleanup ${stage} deferred: ${codeOf(error)}`)
+}
 
 /** 새 작업을 막고, 취소된 자식과 설치 정리가 끝날 때까지 앱 종료를 기다리게 한다. */
 export async function stopKordocWork(): Promise<void> {
@@ -405,6 +411,7 @@ export async function stopKordocWork(): Promise<void> {
   clearTimeout(retryTimer ?? undefined)
   startTimer = retryTimer = null
   await Promise.allSettled([installing, startupWork, ...ledger.inflight.values()])
+  if (cleanupDeferred) throw { code: 'runtime_cleanup_deferred', message: '다음 시작 때 kordoc 정리 재시도' }
 }
 
 /**
@@ -535,7 +542,7 @@ export function startKordocWork(delayMs = START_DELAY_MS): void {
       } else removeKordocHostFile()
       if (!dir && ledger.failed.size > 0) diag('kordoc 설치 확인 실패 — 쓰지 않는 폴더로 표시하고 다시 받는다')
       // ③ 정리 — 설치 여부와 무관하게 매 시작(§4.4).
-      cleanupKordocAt({
+      await cleanupKordocAt({
         root,
         spec: state.spec,
         targetKey: state.targetKey,
@@ -543,7 +550,8 @@ export function startKordocWork(delayMs = START_DELAY_MS): void {
         isDev: !isPackaged(),
         ledger,
         now: () => Date.now(),
-        pidAlive
+        pidAlive,
+        onCleanupError: error => deferKordocCleanup('startup', error)
       })
       // ② 설치 — 온라인일 때만(§4.7).
       if (!dir && typeof net?.isOnline === 'function' && net.isOnline()) kickInstall()

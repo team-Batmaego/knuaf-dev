@@ -378,6 +378,10 @@ else {
       ], SHUTDOWN_DEADLINE_MS).then(async (outcome) => {
         trace(`before-quit#${quitPasses}:shutdown-outcome`, `done=[${outcome.done.join(', ')}] pending=[${outcome.pending.join(', ')}] failed=[${outcome.failed.map((f) => f.name).join(', ')}] elapsedMs=${outcome.elapsedMs}`)
         for (const failure of outcome.failed) console.error('Shutdown failed:', failure.name, codeOf(failure.reason))
+        if (outcome.pending.includes('kordoc.stop')) {
+          trace('task:kordoc.stop:deferred', 'reason=deadline')
+          console.error('[shutdown] kordoc 정리 마감 초과: 다음 시작 때 남은 설치 파일 정리')
+        }
         /**
          * **정착한 실패도 회수 대상이다**(검토 RT2-03). 예전에는 `pending` 이 비었는지만 보고
          * "정리 완료 → app.quit" 으로 갔으므로, sidecar stop 이 실패로 정착해도 회수 시도를

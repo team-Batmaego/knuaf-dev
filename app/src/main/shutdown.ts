@@ -144,7 +144,8 @@ export async function shutdownWithin(tasks: readonly ShutdownTask[], deadlineMs:
     clearTimeout(timer)
     outcome.elapsedMs = Date.now() - startedAt
   }
-  return outcome
+  // 마감 뒤 정착하는 약속이 이미 보고한 종료 결과를 바꾸지 않는다.
+  return { ...outcome, done: [...outcome.done], failed: [...outcome.failed] }
 }
 
 /**

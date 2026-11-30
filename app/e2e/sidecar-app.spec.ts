@@ -1,7 +1,7 @@
 import { expect, test, type ElectronApplication } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -184,7 +184,8 @@ test('kordoc tar: 해제 중 앱을 닫으면 쓰기 자식과 미완성 설치�
     const env = { KNUAF_KORDOC_SPEC: spec, KNUAF_KORDOC_BASE_URL: `http://127.0.0.1:${address.port}`,
       KNUAF_KORDOC_HOST_FILE: join(dir, 'kordoc-host.json'), KNUAF_E2E_HIDDEN: '1', KNUAF_E2E_VISIBLE: '0' }
     const start = () => launch({ userData, env, splash: 'keep' })
-    ;({ electronApp } = await start())
+    const interrupting = await start()
+    electronApp = interrupting.electronApp
     const owner = electronApp.process().pid
     if (!owner) throw new Error('Electron PID missing')
     let destination = ''
@@ -213,10 +214,23 @@ test('kordoc tar: 해제 중 앱을 닫으면 쓰기 자식과 미완성 설치�
     expect(existsSync(destination), 'interrupted installation must not remain').toBe(false)
     expect(readdirSync(root), 'download and lock must be cleaned before exit').toEqual([])
     expect(elapsed, 'quit must finish within the shutdown budget and reclaim allowance').toBeLessThan(12500)
+    const shutdownLog = readFileSync(interrupting.appLog, 'utf8')
+    expect(shutdownLog, 'the interrupted install must use normal app.quit').toMatch(/stage=branch:quit\s/)
+    expect(shutdownLog, 'forced app.exit must not hide a shutdown failure').not.toMatch(/stage=branch:exit\s/)
     console.log(`kordoc tar: quit ${elapsed}ms; stopped after ${count} files; no child or partial installation`)
+    // Seed what a deadline exit can leave behind, using the PID of the app that just exited.
+    // The preceding assertions still require a clean normal quit with no leftover lock or files.
+    mkdirSync(destination, { recursive: true })
+    writeFileSync(join(destination, 'partial'), 'unpublished bytes')
+    const abandonedArchive = join(root, '.download-1.tar.gz')
+    writeFileSync(abandonedArchive, 'incomplete download')
+    writeFileSync(join(root, '.lock'), JSON.stringify({ pid: owner, token: 'stale', startedAt: Date.now() }))
     ;({ electronApp } = await start())
     const published = () => readdirSync(root).filter(name => existsSync(join(root, name, '.knuaf-runtime.json')))
     await expect.poll(published, { timeout: 20000, message: 'next launch publishes a complete install' }).toHaveLength(1)
+    expect(existsSync(destination), 'next launch removes abandoned extraction under recovered lock').toBe(false)
+    expect(existsSync(abandonedArchive), 'next launch removes abandoned archive').toBe(false)
+    await expect.poll(() => existsSync(join(root, '.lock')), { message: 'recovery and reinstall release the lock' }).toBe(false)
     expect(requests, 'next launch downloads again').toBe(2)
     const [entry] = published()
     if (!entry) throw new Error('published install disappeared')

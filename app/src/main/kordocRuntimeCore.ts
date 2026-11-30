@@ -15,6 +15,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { KORDOC_INSTALL_DIR_RE, STAMP, stampState } from './runtimeStore'
 import type { Stamp } from './runtimeStore'
@@ -586,6 +587,7 @@ export interface CleanupDeps {
   ledger: VerifyLedger
   now: () => number
   pidAlive: (pid: number) => boolean
+  onCleanupError?: (error: unknown) => void
 }
 
 /**
@@ -596,10 +598,12 @@ export interface CleanupDeps {
  * `runtimeStore.cleanupRuntimeAt` 을 안 쓰는 이유: 파이썬 계약은 "도장 있으면 절대 안 지움"이고
  * kordoc 은 "명세와 안 맞으면 24시간 뒤 지움"이라 규칙이 다르다(§4.4, KC-03).
  */
-export function cleanupKordocAt(deps: CleanupDeps): void {
+export async function cleanupKordocAt(deps: CleanupDeps): Promise<void> {
   const lock = acquireLock(deps.root, deps.now(), deps.pidAlive)
   if (!lock) return
   const stopBeat = startLockBeat(lock)
+  const remove = (path: string): Promise<void> =>
+    rm(path, { recursive: true, force: true }).catch((error: unknown) => deps.onCleanupError?.(error))
   try {
     let names: string[]
     try { names = readdirSync(deps.root) } catch { return }
@@ -608,13 +612,13 @@ export function cleanupKordocAt(deps: CleanupDeps): void {
       if (name === LOCK) continue
       const path = join(deps.root, name)
       if (name.startsWith(TEMP_PREFIX)) {
-        try { rmSync(path, { recursive: true, force: true }) } catch { /* 다음 시작에 다시 */ }
+        await remove(path)
         continue
       }
       if (!KORDOC_INSTALL_DIR_RE.test(name)) continue
       const state = stampState(path)
       if (state.kind === 'absent') {
-        try { rmSync(path, { recursive: true, force: true }) } catch { /* 다음 시작에 다시 */ }
+        await remove(path)
         continue
       }
       if (state.kind !== 'ok') continue
@@ -630,7 +634,7 @@ export function cleanupKordocAt(deps: CleanupDeps): void {
         continue
       }
       if (deps.now() - retiredAt < RETIRED_MS || !hasUsable) continue
-      try { rmSync(path, { recursive: true, force: true }) } catch { /* 열려 있으면 다음 시작에 */ }
+      await remove(path)
     }
   } finally {
     stopBeat()
@@ -765,17 +769,17 @@ export async function installKordoc(deps: InstallDeps): Promise<string> {
     fresh = null
     return dir
   } finally {
-    try { rmSync(temp, { force: true }) } catch (error) {
-      deps.onCleanupError?.('archive', error)
-    }
-    if (fresh) {
-      // 게시 전 실패 — 아무도 못 본 폴더다(자식 프로세스는 각 다리가 끝난 뒤 돌아왔다).
-      try { rmSync(fresh, { recursive: true, force: true }) } catch (error) {
-        deps.onCleanupError?.('partial', error)
+    // tar·검증 자식이 닫힌 뒤에만 정리한다. 재귀 삭제 중에도 종료 마감이 발화할 수
+    // 있어야 한다. 그때 남은 도장 없는 폴더·임시 파일은 시작 정리가 잠금 아래서 회수한다.
+    try {
+      await rm(temp, { force: true }).catch((error: unknown) => deps.onCleanupError?.('archive', error))
+      if (fresh) {
+        await rm(fresh, { recursive: true, force: true }).catch((error: unknown) => deps.onCleanupError?.('partial', error))
       }
+    } finally {
+      stopBeat()
+      releaseLock(lock)
     }
-    stopBeat()
-    releaseLock(lock)
   }
 }
 
