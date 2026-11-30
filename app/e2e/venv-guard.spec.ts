@@ -9,10 +9,11 @@
 //
 // 이 시험은 고치기 전 빨강이 정상이다(설계 `DESIGN-venv-guard.md` 검토 판정 뒤 구현이 초록으로 만든다).
 import { test, expect } from '@playwright/test'
+import { ok } from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { Script } from 'node:vm'
 import { transpileModule, ModuleKind, ScriptTarget } from 'typescript'
@@ -396,19 +397,34 @@ test('I-02 실제 실행: 고른 앱 환경 python 은 대상 prefix 로 돌고 
   const base = [KNUAF_PYTHON_SAVED, process.platform === 'win32' ? 'python' : 'python3']
     .find((c): c is string => !!c && spawnSync(c, ['-c', 'import venv'], { timeout: 20_000 }).status === 0)
   test.skip(!base && !process.env.CI, 'venv 를 만들 수 있는 python 이 이 기계에 없다')
-  expect(base, 'CI 에서는 실제 venv 시험을 건너뛰지 않는다').toBeTruthy()
+  ok(base, 'CI 에서는 실제 venv 시험을 건너뛰지 않는다')
   const h = harness()
   try {
     const py = h.python as unknown as Api
     const root = py.depsRoot() as string, key = py.depsEnvKey(null) as string, env = join(root, key)
     const make = (dir: string): void => {
-      const run = spawnSync(base!, ['-m', 'venv', '--without-pip', dir], { encoding: 'utf8', timeout: 60_000 })
+      const run = spawnSync(base, ['-m', 'venv', '--without-pip', dir], {
+        encoding: 'utf8', timeout: 60_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+      })
       expect(run.status, run.stderr).toBe(0)
     }
-    make(env); make(join(h.root, '.venv'))
-    const purelib = spawnSync(base!, ['-c', 'import sys,sysconfig; p={"base":sys.argv[1],"platbase":sys.argv[1]}; print(sysconfig.get_path("purelib","venv",vars=p) if "venv" in sysconfig.get_scheme_names() else sysconfig.get_path("purelib",vars=p))', join(h.root, '.venv')], { encoding: 'utf8' }).stdout.trim()
-    writeFileSync(join(purelib, 'zz_planted.pth'), `import pathlib; pathlib.Path(${JSON.stringify(h.marker)}).write_text('ran')\n`)
-    writeFileSync(join(h.root, 'json.py'), `import pathlib; pathlib.Path(${JSON.stringify(h.marker)}).write_text('ran')\n`)
+    const foreign = join(h.root, '.venv')
+    make(env); make(foreign)
+    // Node decodes the pipe as UTF-8; force Python to encode it that way even on Windows.
+    const locate = spawnSync(base, ['-c', 'import sys,sysconfig; p={"base":sys.argv[1],"platbase":sys.argv[1]}; print(sysconfig.get_path("purelib","venv",vars=p) if "venv" in sysconfig.get_scheme_names() else sysconfig.get_path("purelib",vars=p))', foreign], {
+      encoding: 'utf8', timeout: 20_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+    })
+    const locateInfo = `sysconfig: status=${locate.status}, signal=${locate.signal}, error=${locate.error?.message ?? 'none'}\nstderr: ${locate.stderr ?? ''}`
+    expect(locate.status, locateInfo).toBe(0)
+    const purelib = locate.stdout?.trim() ?? ''
+    expect(isAbsolute(purelib), `${locateInfo}\nExpected an absolute purelib path, got ${JSON.stringify(purelib)}`).toBe(true)
+    const within = relative(realpathSync.native(foreign), realpathSync.native(purelib))
+    expect(within && !isAbsolute(within) && within !== '..' && !within.startsWith(`..${sep}`), `purelib must be inside the test venv: ${purelib}`).toBe(true)
+    const bait = `import pathlib; pathlib.Path(${JSON.stringify(h.marker)}).write_text('ran')\n`
+    for (const path of [join(purelib, 'zz_planted.pth'), join(h.root, 'json.py')]) {
+      writeFileSync(path, bait)
+      expect(readFileSync(path, 'utf8'), `Fixture written at ${path}`).toBe(bait)
+    }
     writeFileSync(join(env, 'knuaf-ready.json'), JSON.stringify({ key }))
     const pick = h.python.choosePython(h.root, null)
     expect(pick.kind).toBe('venv')
@@ -424,9 +440,14 @@ test('I-02 실제 실행: 고른 앱 환경 python 은 대상 prefix 로 돌고 
     expect(spawnSync(pick.python, ['-c', 'pass'], { cwd: h.dir, timeout: 20_000 }).status).toBe(0)
     expect(existsSync(h.marker)).toBe(false)
     // 미끼가 살아 있음을 확인한다(검사가 헛돌지 않게): 폴더 .venv 를 일부러 띄우면 표시가 남는다.
-    const planted = (h.depsEnv as unknown as Api).envPython(join(h.root, '.venv')) as string
-    spawnSync(planted, ['-c', 'pass'], { cwd: h.dir, timeout: 20_000 })
-    expect(existsSync(h.marker)).toBe(true)
+    const planted = (h.depsEnv as unknown as Api).envPython(foreign)
+    ok(typeof planted === 'string' && isAbsolute(planted), `Expected the test venv interpreter under ${foreign}`)
+    const control = spawnSync(planted, ['-c', 'pass'], {
+      cwd: h.dir, encoding: 'utf8', timeout: 20_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+    })
+    const controlInfo = `Positive control (${planted}): status=${control.status}, signal=${control.signal}, error=${control.error?.message ?? 'none'}\nstderr: ${control.stderr ?? ''}`
+    expect(control.status, controlInfo).toBe(0)
+    expect(existsSync(h.marker), controlInfo).toBe(true)
   } finally { h.cleanup() }
 })
 
