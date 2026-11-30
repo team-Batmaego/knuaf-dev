@@ -19,7 +19,7 @@ import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdir
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { KordocRuntime } from './chat/kordocMcp'
-import { diag } from './diagLog'
+import { codeOf, diag } from './diagLog'
 import {
   SHIM_NAME,
   insideDir,
@@ -293,6 +293,12 @@ function pidAlive(pid: number): boolean {
  * 돌려 보기(§4.3) — `--version` 은 shim 이 없어도 통과한다(윈도 실측 1). 그래서 `generate` 로
  * 실제 한 파일을 만들어 본다. 인자는 배열 그대로 넘긴다(`shell: false`).
  */
+const smokeChildren = new Set<ChildProcess>()
+
+export function kordocSmokePids(): number[] {
+  return [...smokeChildren].flatMap(child => child.pid && child.exitCode === null && child.signalCode === null ? [child.pid] : [])
+}
+
 function smoke(execPath: string, dir: string, cli: string, signal?: AbortSignal): Promise<void> {
   let box: string
   try { box = mkdtempSync(join(dir, '.s-')) } catch (error) { return Promise.reject(error) }
@@ -337,12 +343,14 @@ function smoke(execPath: string, dir: string, cli: string, signal?: AbortSignal)
     finish(error instanceof Error ? error : new Error(String(error)))
     return promise
   }
+  smokeChildren.add(child)
   signal?.addEventListener('abort', cancel, { once: true })
   if (signal?.aborted) cancel()
   let stderr = ''
   child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
   child.on('error', (error) => { stopped ??= error })
   child.on('close', (code) => {
+    smokeChildren.delete(child)
     if (stopped) return finish(stopped)
     if (code !== 0) return finish(new Error(`kordoc 확인 실행 exit ${code}: ${stderr.slice(-300)}`))
     try {
@@ -374,24 +382,29 @@ function installDeps(state: Extract<SpecState, { kind: 'ok' }>, signal: AbortSig
     freeBytes,
     download: (url, dest, expected, progress, abort) =>
       downloadToFile(url, dest, expected, progress, abort, { fetch: net.fetch }),
-    extract: (archive, dest) => extract(archive, dest, 0),
-    listEntries: listArchiveEntries,
+    extract: (archive, dest) => extract(archive, dest, 0, signal),
+    listEntries: (archive) => listArchiveEntries(archive, signal),
     smoke,
     signal,
+    onCleanupError: (stage, error) => diag(`kordoc cleanup ${stage} failed: ${codeOf(error)}`),
     onEvent
   }
 }
 
 let installing: Promise<string> | null = null
-let controller: AbortController | null = null
+const shutdown = new AbortController()
+let startTimer: ReturnType<typeof setTimeout> | null = null
+let startupWork: Promise<void> | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 let startWorkDone = false
 
-/** 진행 중 설치 취소. 다음 설치 요청은 새로 시작한다. */
-export function cancelKordocInstall(): boolean {
-  if (!controller) return false
-  controller.abort()
-  return true
+/** 새 작업을 막고, 취소된 자식과 설치 정리가 끝날 때까지 앱 종료를 기다리게 한다. */
+export async function stopKordocWork(): Promise<void> {
+  shutdown.abort()
+  clearTimeout(startTimer ?? undefined)
+  clearTimeout(retryTimer ?? undefined)
+  startTimer = retryTimer = null
+  await Promise.allSettled([installing, startupWork, ...ledger.inflight.values()])
 }
 
 /**
@@ -399,6 +412,7 @@ export function cancelKordocInstall(): boolean {
  * `ensureKordoc` 이 확인 전에 설치를 넘기지 않도록 여기서 **기다린다**.
  */
 export async function verifyKordoc(): Promise<boolean> {
+  if (shutdown.signal.aborted) return false
   const state = kordocSpecState()
   if (state.kind !== 'ok') return false
   const dir = await readyKordocDir({
@@ -409,7 +423,8 @@ export async function verifyKordoc(): Promise<boolean> {
     execPath: process.execPath,
     ledger,
     now: () => Date.now(),
-    smoke
+    smoke,
+    signal: shutdown.signal
   })
   return dir !== null
 }
@@ -419,6 +434,7 @@ export async function verifyKordoc(): Promise<boolean> {
  * `runtime_locked` 는 오류가 아니라 "이번엔 안 함"이다 — 부르는 쪽이 건너뛴다.
  */
 export function installKordocRuntime(onEvent?: (event: Progress) => void): Promise<string> {
+  if (shutdown.signal.aborted) return Promise.reject({ code: 'runtime_cancelled', message: '앱 종료 중' })
   if (installing) return installing
   const state = kordocSpecState()
   if (state.kind !== 'ok') {
@@ -428,9 +444,8 @@ export function installKordocRuntime(onEvent?: (event: Progress) => void): Promi
       message: state.kind === 'invalid' ? state.reason : '이 PC 의 대상이 없음'
     })
   }
-  const abort = new AbortController()
-  controller = abort
-  const promise = installKordoc(installDeps(state, abort.signal, onEvent)).then((dir) => {
+  const promise = installKordoc(installDeps(state, shutdown.signal, onEvent)).then((dir) => {
+    if (shutdown.signal.aborted) return dir
     try {
       if (!writeKordocHostFile(dir, state.spec, state.target)) removeKordocHostFile()
     } catch (error) {
@@ -439,19 +454,16 @@ export function installKordocRuntime(onEvent?: (event: Progress) => void): Promi
     }
     return dir
   }).catch((error: unknown) => {
-    if (!refreshHostFileForUsableRuntime()) removeKordocHostFile()
+    if (!shutdown.signal.aborted && !refreshHostFileForUsableRuntime()) removeKordocHostFile()
     throw error
   })
-  installing = promise
-  return promise.finally(() => {
-    installing = null
-    controller = null
-  })
+  installing = promise.finally(() => { installing = null })
+  return installing
 }
 
 /** 설치를 **기다리지 않고** 띄운다 — 첫 메시지가 내려받기 동안 멈추지 않게(§5.2). */
 function kickInstall(): void {
-  if (installing) return
+  if (shutdown.signal.aborted || installing) return
   if (!retry.mayStart(Date.now())) return
   void installKordocRuntime().then(
     () => {
@@ -462,6 +474,7 @@ function kickInstall(): void {
       }
     },
     (error: unknown) => {
+      if (shutdown.signal.aborted) return
       const code = (error as { code?: string }).code ?? 'unknown'
       retry.failed(Date.now())
       if (code === 'runtime_locked') return
@@ -472,7 +485,7 @@ function kickInstall(): void {
 }
 
 function scheduleRetry(): void {
-  if (retryTimer) return
+  if (shutdown.signal.aborted || retryTimer) return
   retryTimer = setTimeout(() => {
     retryTimer = null
     kickInstall()
@@ -487,10 +500,11 @@ function scheduleRetry(): void {
 export function startKordocWork(delayMs = START_DELAY_MS): void {
   // Electron 밖(ipc.ts 를 올리는 Node 시험)에서는 앱도, 쓸 안내 파일도 없다 — 타이머조차 걸지 않는다.
   if (typeof app?.isPackaged !== 'boolean') return
-  if (startWorkDone) return
+  if (shutdown.signal.aborted || startWorkDone) return
   startWorkDone = true
-  const timer = setTimeout(() => {
-    void (async () => {
+  startTimer = setTimeout(() => {
+    startTimer = null
+    startupWork = (async () => {
       const state = kordocSpecState()
       if (state.kind !== 'ok') {
         if (state.kind === 'invalid') diag(`kordoc 명세 오류: ${state.reason}`)
@@ -507,8 +521,10 @@ export function startKordocWork(delayMs = START_DELAY_MS): void {
         execPath: process.execPath,
         ledger,
         now: () => Date.now(),
-        smoke
+        smoke,
+        signal: shutdown.signal
       })
+      if (shutdown.signal.aborted) return
       if (dir) {
         try {
           if (!writeKordocHostFile(dir, state.spec, state.target)) refreshHostFileForUsableRuntime()
@@ -532,11 +548,12 @@ export function startKordocWork(delayMs = START_DELAY_MS): void {
       // ② 설치 — 온라인일 때만(§4.7).
       if (!dir && typeof net?.isOnline === 'function' && net.isOnline()) kickInstall()
     })().catch((error: unknown) => {
+      if (shutdown.signal.aborted) return
       diag(`kordoc 시작 작업 실패: ${String(error)}`)
       if (!refreshHostFileForUsableRuntime()) removeKordocHostFile()
     })
   }, delayMs)
-  timer.unref?.()
+  startTimer.unref?.()
 }
 
 /**
@@ -554,6 +571,7 @@ export function withManagedKordoc(
     resolveManaged: async () => {
       try {
         await verifyKordoc()
+        if (shutdown.signal.aborted) return null
         const managed = managedKordoc()
         if (managed) {
           const state = kordocSpecState()
@@ -568,7 +586,7 @@ export function withManagedKordoc(
         } else if (!refreshHostFileForUsableRuntime()) removeKordocHostFile()
         return managed
       } catch (error) {
-        if (!refreshHostFileForUsableRuntime()) removeKordocHostFile()
+        if (!shutdown.signal.aborted && !refreshHostFileForUsableRuntime()) removeKordocHostFile()
         throw error
       }
     },

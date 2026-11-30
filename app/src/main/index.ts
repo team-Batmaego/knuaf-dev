@@ -8,6 +8,8 @@ import type { AccountProbe } from './lanes/accounts'
 import { sweepRelayPlugins } from './chat/claude'
 import { APP_ROOT, pruneDepsEnvs } from './python'
 import { cleanupRuntime } from './runtime'
+import { kordocSmokePids, stopKordocWork } from './kordocRuntime'
+import { runtimeTarPids } from './kordocRuntimeCore'
 import { installMenu, type MenuAction } from './menu'
 import { LEGACY_USERDATA_NAMES, migrateUserDataDir } from './userdata'
 import { APP_NAME } from '../shared/name'
@@ -334,7 +336,9 @@ else {
        * 회수 대상은 **우리가 아는 pid** 전부다. 사이드카만 모으면 Codex/Claude 엔진 자식은
        * 목록에 없어서 "고아 0"으로 읽힐 수 있다(검토 RT2-03). 범위를 로그에 그대로 적는다.
        */
-      const knownPids = (): number[] => [...new Set([...sidecar.ownedPids(), ...(chat?.ownedPids() ?? [])])]
+      const knownPids = (): number[] => [...new Set([
+        ...sidecar.ownedPids(), ...(chat?.ownedPids() ?? []), ...runtimeTarPids(), ...kordocSmokePids()
+      ])]
       /**
        * 시험 전용 이음매 — 정리가 마감을 넘기는 상황을 결정적으로 만든다(`KNUAF_E2E_QUIT_STALL=1`).
        * 실제 결함을 재현하려고 앱을 멈추게 하는 대신, 이 스위치가 켜졌을 때만 sidecar 정리를
@@ -355,6 +359,7 @@ else {
       void shutdownWithin([
         task('sidecar.stop', () => stalled ? Promise.withResolvers<void>().promise : sidecar.stopForExit()),
         task('probe.close', () => probe?.close() ?? Promise.resolve()),
+        task('kordoc.stop', stopKordocWork),
         /**
          * 연결 정리가 마감을 넘겼으면 **실패로 승격한다**(검토 RT3 차단). 예전에는 `close()` 가
          * 성공 모양(`void`)을 돌려줘 이 정리가 `done` 으로 집계됐고, 그래서 `needsReclaim=false` —
