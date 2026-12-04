@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "app": {
-    "latest": "0.7.4",
-    "page": "https://github.com/team-Batmaego/knuaf-dev/releases/tag/v0.7.4",
+    "latest": "0.7.5",
+    "page": "https://github.com/team-Batmaego/knuaf-dev/releases/tag/v0.7.5",
     "win32-x64": {
-      "manifest": "eyJzY2hlbWEiOjEsIm5hbWUiOiJrbnVhZi1kZXYtYXBwIiwidmVyc2lvbiI6IjAuNy40IiwicGxhdGZvcm0iOiJ3aW4zMi14NjQiLCJ1cmwiOiJodHRwczovL2dpdGh1Yi5jb20vdGVhbS1CYXRtYWVnby9rbnVhZi1kZXYvcmVsZWFzZXMvZG93bmxvYWQvdjAuNy40L2tudWFmLWRldi0wLjcuNC14NjQuZXhlIiwic2l6ZSI6NDE2Mzc0NjA0LCJzaGEyNTYiOiJlMDY2MDJmMTg4YmNlYTNmNmY1ZTU5Y2UzYjFkZmM2NzZlNWI4NGQ2Zjc3MDdiM2U5MDRkZjE5ODEzMzEwNTI1In0=",
-      "sig": "wJ46Y4rVWK2hjrMJCmYKtcPTRPM4KEG52kyPIO0vDN/81YF0yYExT6NIE7M6DNAoAW3Qdn2hlXb6X+pyK/MhDw==",
-      "version": "0.7.4",
+      "manifest": "eyJzY2hlbWEiOjEsIm5hbWUiOiJrbnVhZi1kZXYtYXBwIiwidmVyc2lvbiI6IjAuNy41IiwicGxhdGZvcm0iOiJ3aW4zMi14NjQiLCJ1cmwiOiJodHRwczovL2dpdGh1Yi5jb20vdGVhbS1CYXRtYWVnby9rbnVhZi1kZXYvcmVsZWFzZXMvZG93bmxvYWQvdjAuNy41L2tudWFmLWRldi0wLjcuNS14NjQuZXhlIiwic2l6ZSI6NDE2NDcwMTkzLCJzaGEyNTYiOiI5Y2Q5MDY4YzFhNGIyOTI1OTNkYTEwYWFiODgzOTQ1OTE0OTJmZTQ4YWIzMmJmZDIzZmJmNWY1ZGU3MjgzNjc2In0=",
+      "sig": "DlH8YDj/T6YzVYpHyg8kkqarwdAk22GSfUjQ/V4TVTPgpH8QIoJnwbEtAkv59gjzdYNqtYq6to6QV9GhT4mYAA==",
+      "version": "0.7.5",
       "platform": "win32-x64",
-      "url": "https://github.com/team-Batmaego/knuaf-dev/releases/download/v0.7.4/knuaf-dev-0.7.4-x64.exe",
-      "size": 416374604,
-      "sha256": "e06602f188bcea3f6f5e59ce3b1dfc676e5b84d6f7707b3e904df19813310525"
+      "url": "https://github.com/team-Batmaego/knuaf-dev/releases/download/v0.7.5/knuaf-dev-0.7.5-x64.exe",
+      "size": 416470193,
+      "sha256": "9cd9068c1a4b292593da10aab88394591492fe48ab32bfd23fbf5f5de7283676"
     }
   },
   "skill": {
