@@ -10,6 +10,7 @@ import { ClaudeAuthenticationError, ClaudeConnection } from './claude'
 import { CodexAuthenticationError, CodexConnection } from './codex'
 // v0.7(C4 인계 이음매·잡 러너·레인 실패)와 v0.6.4(지킴이·kordoc MCP)가 같은 파일에 산다.
 import { MainTurnUsageError, subscriptionEnv, type AgentConnection, type AgentOptions, type GuardContext } from './contracts'
+import { ChatImageError, type AgentImage, type ImageBatch, type ChatImages } from './images'
 import { chatConnectionKey } from './jobs/key'
 import { JobRunner, type JobConnection, type JobRecord, type JobResult, type JobSpec, type RelayRequest } from './jobs'
 import { JobStore, type ConsentRecord } from './jobs/store'
@@ -203,6 +204,7 @@ export class ChatService {
   /** 종료 시작과 동시에 새 연결·상태 확인을 막는다. 기존 연결은 close()가 정리한다. */
   beginShutdown(): void {
     this.shuttingDown = true
+    this.opts.chatImages?.clear()
     // 종료도 그림 준비 대기를 깨운다(I-02) — 종료 중에 매달린 전송이 남지 않게.
     for (const prep of this.preps.values()) prep.wake()
   }
@@ -278,6 +280,7 @@ export class ChatService {
   constructor(private opts: {
     skillSource: () => string; userData: string; env?: NodeJS.ProcessEnv
     emit: (s: ChatSnapshot) => void; openExternal: (url: string) => Promise<void>
+    chatImages?: ChatImages
     /** Test seam: build connections without spawning real agent processes (e2e/chat.spec.ts). */
     connectionFactory?: (provider: Provider, options: AgentOptions) => AgentConnection
     /**
@@ -294,8 +297,10 @@ export class ChatService {
      * 실패는 `null` 또는 예외(둘 다 "이번엔 못 붙었다")이고, 그때도 대화는 그대로 간다.
      */
     ensureKordoc?: (root: string) => Promise<KordocRuntime | null>
-    /** 도우미가 쓸 Python — 프로젝트 .venv 와 번들 CPython. */
+    /** 도우미가 쓸 Python — 앱 데이터 의존성 환경(S-01)과 번들 CPython. */
     venvPython?: (root: string) => string | null
+    /** S-01 §3.4: 도우미 env 의 `KNUAF_DEPS_VENV`(앱 데이터 환경). 없으면 빈 값으로 닫는다(READONLY 는 늘). */
+    depsVenv?: (root: string) => string
     bundledPython?: () => string | null
     /** 학생이 "이 폴더에서는 계속 허용"을 고른 폴더인가. */
     isTrusted?: (root: string) => boolean
@@ -356,7 +361,7 @@ export class ChatService {
     handoff?: HandoffSeam
   }) {}
   private get writeFs(): SafeWriteFs { return this.opts.fs ?? { writeFileSync, renameSync, unlinkSync, readFileSync: (p) => readFileSync(p, 'utf8') } }
-  /** PATH 앞자리에 둘 인터프리터 bin 경로 — 프로젝트 .venv 가 번들보다 우선한다. */
+  /** PATH 앞자리에 둘 인터프리터 bin 경로 — 앱 데이터 의존성 환경이 번들보다 우선한다. */
   private pythonBinDirs(root: string): string[] {
     const venv = this.opts.venvPython?.(root) ?? null
     const bundled = this.opts.bundledPython?.() ?? null
@@ -763,7 +768,7 @@ export class ChatService {
     let c = this.connections.get(key)
     if (!c) {
       const guard = this.guardFor(root)
-      const env = this.opts.env ?? subscriptionEnv(this.pythonBinDirs(root))
+      const env = this.opts.env ?? subscriptionEnv(this.pythonBinDirs(root), this.opts.depsVenv?.(root) ?? '')
       const figureEnv = this.opts.figures?.env
       const options: AgentOptions = {
         binary: '', root, skill: this.skillDir(root, provider),
@@ -791,8 +796,29 @@ export class ChatService {
         c = provider !== 'claude' ? new CodexConnection(options) : new ClaudeConnection(options)
       }
       this.connections.set(key, c)
+      this.connEnvSig.set(c, this.envSignature(root))
     }
     return c
+  }
+  /** 연결을 만들 때 읽은 도우미 환경(앱 의존성 환경 + PATH 앞자리)의 서명 — 전송 직전에 지금 값과 비교한다(I-02). */
+  private connEnvSig = new WeakMap<AgentConnection, string>()
+  private envSignature(root: string): string {
+    return JSON.stringify([this.opts.depsVenv?.(root) ?? '', this.pythonBinDirs(root)])
+  }
+  /**
+   * 전송에 쓸 연결. 준비 전에 만든 연결은 빈 환경·옛 PATH 를 계속 쥐므로(I-02), 환경이 바뀌었으면 — 이 전송은
+   * 폴더·공급자별 실행 잠금 안이라 진행 중인 턴이 없다 — 옛 연결을 정리하고 새로 연다. 같은 폴더·공급자의 대화는
+   * 스냅샷의 sessionId 로 이어진다(reopenConnection 과 같은 길). env 를 밖에서 고정해 준 경우는 비교하지 않는다.
+   */
+  private async currentConnection(root: string, provider: Provider): Promise<AgentConnection> {
+    const key = this.key(root, provider)
+    const existing = this.connections.get(key)
+    if (existing && !this.opts.env && this.connEnvSig.get(existing) !== this.envSignature(root)) {
+      this.connections.delete(key)
+      this.kordocAttach.delete(existing)
+      try { await existing.stop() } catch { /* 이미 죽은 연결 — 버리는 것이 목적이다 */ }
+    }
+    return this.connection(root, provider)
   }
   async status(root: string, provider: Provider): Promise<ConnectionStatus> {
     return agentActivity.run(async () => {
@@ -924,7 +950,7 @@ export class ChatService {
       const guard = this.guardFor(root)
       const options: AgentOptions = {
         binary: '', root, skill: this.skillDir(root, provider),
-        env: providerEnv(provider, this.opts.env ?? subscriptionEnv(this.pythonBinDirs(root))),
+        env: providerEnv(provider, this.opts.env ?? subscriptionEnv(this.pythonBinDirs(root), this.opts.depsVenv?.(root) ?? '')),
         openExternal: this.opts.openExternal, trusted: () => false,
         guard,
         skillBundleSource: () => this.opts.skillSource()
@@ -979,9 +1005,10 @@ export class ChatService {
       } catch (error) { this.pendingLogins.delete(provider); throw error }
     })
   }
-  async send(root: string, provider: Provider, text: string, requestId: string) {
+  async send(root: string, provider: Provider, text: string, requestId: string, imageBatch?: ImageBatch) {
     agentActivity.ensureActive()
     if (!text.trim() || text.length > 100_000) throw new Error('답변을 입력해 주세요. 한 번에 100,000자까지 보낼 수 있어요.')
+    if (imageBatch && provider !== 'codex' && provider !== 'claude') throw new ChatImageError('provider')
     this.effectiveChoice(provider)
     this.snapshot(root, provider)
     const s = this.snapshots.get(this.key(root, provider))!
@@ -1003,7 +1030,7 @@ export class ChatService {
         installSkill(source, skill, version, source)
         s.messages.push({ id: randomUUID(), role: 'system', text: `규칙집이 갱신됐어요 (이전 ${old} → 현재 ${version})`, at: new Date().toISOString() })
       } else installSkill(source, skill, version, source) // Refresh GUI ownership even for an unchanged copy.
-      const connection = this.connection(root, provider)
+      const connection = await this.currentConnection(root, provider)
       if (!(await this.checkedStatus(provider, connection)).connected) throw new Error(this.authRequired.has(provider) ? authCopy(provider) : 'AI 계정 연결을 먼저 완료해 주세요.')
       // 전송 전 확인 — 여기서 던지면 보낸 말이 대화에 남지 않고 초안도 그대로다. 예전 모델로
       // 조용히 보내는 대신 학생에게 오류로 알린다(검토 MC1-01).
@@ -1011,6 +1038,7 @@ export class ChatService {
       // 폴더의 첫 전송에서만 kordoc 런타임을 확인해 이 연결에 넘긴다(§3.2). 실패해도 대화는 간다.
       // 상태를 확인하지 못한 연결은 버리고 새 연결을 받을 수 있다(M1-02) — 그 연결로 실행한다.
       const attach = await this.attachKordoc(s, connection)
+      imageBatch?.accept()
       for (const note of attach.notes) {
         s.messages.push({ id: randomUUID(), role: 'system', text: note, at: new Date().toISOString() })
       }
@@ -1018,7 +1046,8 @@ export class ChatService {
       s.skillHash = version; s.skillLoaded = false; s.state = 'running'; s.error = undefined
       s.errorKind = undefined
       s.authRequired = undefined
-      s.messages.push({ id: requestId, role: 'user', text, at: new Date().toISOString(), delivery: 'pending' })
+      s.messages.push({ id: requestId, role: 'user', text, at: new Date().toISOString(), delivery: 'pending',
+        ...(imageBatch ? { attachments: imageBatch.images.map(item => item.receipt) } : {}) })
       this.publish(s)
       /**
        * 그림 통로 고리 — 학생 메시지가 대화에 남은 뒤, 엔진을 부르기 전. 그림 명령이 없는 판에서는
@@ -1057,7 +1086,7 @@ export class ChatService {
           prep.settle()
           if (this.preps.get(figureKey) === prep) this.preps.delete(figureKey)
         }
-        if (prep.cancelled) {
+        if (prep.cancelled || imageBatch?.current() === false) {
           // 중단·종료가 준비 도중에 왔다. `stop()` 이 이미 `stopped` 를 게시했다 — 여기서 엔진을 부르면
           // 학생이 멈춘 턴이 뒤늦게 시작된다. 잠금만 풀고 지금 스냅샷을 돌려준다.
           //
@@ -1084,7 +1113,7 @@ export class ChatService {
        * 잠금을 그대로 풀고 `endTurn()` **약속만** `figureClosing` 에 잡아 둔다 — 다음 턴이 시작 전에
        * 그 약속을 기다린다(위 `figures` 블록). 통로가 없으면 이 블록 자체가 없다(바이트 동일 경로).
        */
-      const finished = this.execute(s, live, text, requestId)
+      const finished = this.execute(s, live, text, requestId, imageBatch?.images.map(item => item.image))
       const run = figures
         ? finished.finally(() => {
           // 턴이 성공·실패·중단 어느 쪽으로 끝나도 닫는다. 동기 예외까지 삼키고 잠금은 반드시 푼다.
@@ -1103,7 +1132,7 @@ export class ChatService {
       return structuredClone(s)
     } catch (e) { release(); throw e }
   }
-  private async execute(s: ChatSnapshot, connection: AgentConnection, text: string, requestId: string) {
+  private async execute(s: ChatSnapshot, connection: AgentConnection, text: string, requestId: string, images?: readonly AgentImage[]) {
     const key = this.key(s.root, s.provider)
     this.limitTurns.delete(key)
     // 서버 재생(과거 턴)은 스냅샷에 assistant 기록이 하나도 없을 때만 — 이미 있으면
@@ -1157,7 +1186,7 @@ export class ChatService {
           }
           delivered(); this.publish(s)
         }
-      }, replayHistory)
+      }, replayHistory, images)
       delivered()
       // 정상 종료는 답변 도착을 보장하지 않는다. 원인(문맥 소진 등)은 단정하지 않는다.
       // 중단·복구·승인 대기는 기존 상태를 유지하고 무료 본대화에만 안내한다.
@@ -1751,7 +1780,8 @@ export class ChatService {
         root: s.root,
         entry: error.entry,
         reason: 'limit',
-        students: s.messages.filter(m => m.role === 'user').map(m => ({ text: m.text, attachments: [] })),
+        students: s.messages.filter(m => m.role === 'user').map(m => ({ text: m.text,
+          attachments: (m.attachments ?? []).map(({ name, sha256 }) => ({ name, hash: sha256 })) })),
         lastAssistant: lastAssistant ? { text: lastAssistant.text, interrupted: false } : null,
         beforeHashes: store.thesisBaseline(s.root) ?? {},
         afterHashes: thesisHashes(s.root),
@@ -1800,6 +1830,8 @@ export class ChatService {
     if (!seam) throw new LaneFailure('unavailable', '이어 받기가 아직 앱에 이어지지 않았어요.')
     const proposal = seam.visible().find(entry => entry.proposalId === proposalId && entry.root === canonical(root))
     if (!proposal) throw new LaneFailure('not-found', '이어 받을 대화를 찾지 못했어요.')
+    const previous = this.snapshots.get(this.key(root, proposal.oldOwner.company)) ?? this.readChat(root, proposal.oldOwner.company)
+    const imageCount = previous?.messages.reduce((count, message) => count + (message.attachments?.length ?? 0), 0) ?? 0
     const owner = await seam.continue(proposalId)
     if (!owner) throw new LaneFailure('unavailable', '지금은 이어 받을 수 없어요 — 상황이 바뀌었어요.')
     await this.switchOwner(root, owner)
@@ -1807,7 +1839,7 @@ export class ChatService {
       id: randomUUID(), at: new Date().toISOString(), kind: 'handoff-done',
       from: proposal.from,
       to: { company: proposal.entry.company, model: proposal.entry.model ?? '', effort: proposal.entry.effort },
-      archiveId: proposal.proposalId
+      archiveId: proposal.proposalId, ...(imageCount ? { imageCount } : {})
     })
   }
   /** §4-1 [나중에] — 제안을 접는다. 기존 대화 오류 줄이 그대로 남는다. */
@@ -1854,6 +1886,7 @@ export class ChatService {
     this.handoffOpened.set(request.id, previous ? structuredClone(previous) : null)
     await this.connections.get(key)?.stop()
     this.connections.delete(key)
+    this.opts.chatImages?.clear(request.root)
     const fresh: ChatSnapshot = { root: request.root, provider, state: 'idle', messages: [] }
     this.snapshots.set(key, fresh)
     this.publish(fresh)

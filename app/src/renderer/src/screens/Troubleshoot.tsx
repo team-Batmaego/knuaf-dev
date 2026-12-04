@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useProject } from '../store/project'
 import { preparationFailureTitle, usePrep } from '../store/prep'
 import { useEdits } from '../store/edits'
-import { rpc } from '../rpc'
+import { rpc, RpcFailure } from '../rpc'
 import { Disclosure } from '../components/Disclosure'
 import { Feedback } from '../components/Feedback'
 import { Confirm } from '../components/Confirm'
@@ -10,44 +10,55 @@ import { Badge, StatusBadge } from '../components/Badge'
 import { ProgressPanel } from '../components/ProgressPanel'
 import { useRunner } from '../components/useRunner'
 import { Icon } from '../components/Icon'
-import { COMPLETION, EMPTY, KORDOC_SENTENCE, LOCK_COPY, STATUS_LABEL, describeError, type DescribedError } from '../copy'
-import type { HistoryRow, LockInfo } from '../../../shared/types'
+import { COMPLETION, DEPS_COPY, EMPTY, KORDOC_SENTENCE, LOCK_COPY, STATUS_LABEL, describeError, describeRecovery, type DescribedError } from '../copy'
+import { canRecoverMoved, needsSkillUpdate, recoveryOutcome, resumableRecovery, type RecoveryOutcome } from '../../../shared/lock-recovery'
+import type { LockInfo, TroubleshootFacts } from '../../../shared/types'
 import { useShallow } from 'zustand/react/shallow'
 
 /**
  * The five troubleshooting 펼침들, embedded in 설정 > 문제 해결 (03-화면/08).
  * Failure feedback deep-links land on `data-preset="fix:<id>"`.
  */
-export function TroubleshootSections() {
+export function TroubleshootSections({ active }: { readonly active: boolean }) {
   const { root, hasProject, status, refresh, refreshSidecar, sidecar } = useProject(useShallow((s) => ({ root: s.root, hasProject: s.hasProject, status: s.status, refresh: s.refresh, refreshSidecar: s.refreshSidecar, sidecar: s.sidecar })))
   const preparation = usePrep(s => root ? s.dependencies[root] : undefined)
-  const [diagnosis, setDiagnosis] = useState<{ root: string; data: Record<string, any> } | null>(null)
+  const [diagnosis, setDiagnosis] = useState<{ root: string; data: TroubleshootFacts } | null>(null)
   const doc = diagnosis?.root === root ? diagnosis.data : null
   const requestSeq = useRef(0)
   const lockRequestSeq = useRef(0)
-  const [lockObservation, setLockObservation] = useState<{ root: string; data: LockInfo } | null>(null)
+  // `seq` — 이 관측을 낳은 조회 번호. 복구 결과 뒤 재조회가 성공했는지 가를 때 쓴다(Roh r2 I-01).
+  const [lockObservation, setLockObservation] = useState<{ root: string; data: LockInfo; seq: number } | null>(null)
   const [lockErr, setLockErr] = useState<DescribedError | null>(null)
   const [lockBusy, setLockBusy] = useState(false)
   const [err, setErr] = useState<DescribedError | null>(null)
   const [msg, setMsg] = useState<{ title: string; body?: string } | null>(null)
   const [confirm, setConfirm] = useState<{ kind: 'unlock' | 'restore' | 'init'; rev?: number } | null>(null)
+  // 안내 문구는 그릴 때 정한다 — 결과 뒤 잠금 재조회가 성공했는지(`afterSeq` 보다 새 관측)에 따라 갈린다.
+  const [moved, setMoved] = useState<{ root: string; outcome: RecoveryOutcome; raw: string; afterSeq: number } | null>(null)
   const deps = useRunner()
   const kordoc = useRunner()
-  const load = useCallback(async () => {
-    if (!root) return
+  // Completion handlers can outlive the render that started them.
+  const activeRef = useRef(false)
+  useLayoutEffect(() => {
+    activeRef.current = active
+    return () => { activeRef.current = false }
+  }, [active])
+  const load = useCallback(async (checkDeps = false) => {
+    if (!activeRef.current || !root || useProject.getState().root !== root) return
     const seq = ++requestSeq.current
     const lockSeq = ++lockRequestSeq.current
     setErr(null); setDiagnosis(null); setLockObservation(null); setLockErr(null); setLockBusy(true)
     // Lock inspection must not wait for dependency imports or the aggregate folder scan.
     const inspected = rpc.lockInfo(root).then((data) => {
-      if (lockSeq === lockRequestSeq.current) setLockObservation({ root, data })
+      if (lockSeq === lockRequestSeq.current) setLockObservation({ root, data, seq: lockSeq })
     }).catch((e: unknown) => {
       if (lockSeq === lockRequestSeq.current) setLockErr(describeError(e))
     }).finally(() => {
       if (lockSeq === lockRequestSeq.current) setLockBusy(false)
     })
-    const checked = useProject.getState().prepareDeps(root, { install: false })
-    const diagnosed = rpc.doctor(root).then((data) => {
+    // Opening a folder owns preparation. Only an explicit recheck invalidates its result.
+    const checked = checkDeps ? useProject.getState().prepareDeps(root, { install: false }) : undefined
+    const diagnosed = rpc.troubleshoot(root).then((data) => {
       if (seq === requestSeq.current) setDiagnosis({ root, data })
     }).catch((e: unknown) => {
       if (seq === requestSeq.current) setErr(describeError(e))
@@ -55,17 +66,18 @@ export function TroubleshootSections() {
     await Promise.all([inspected, checked, diagnosed])
   }, [root])
   useEffect(() => {
-    setErr(null); setMsg(null); setConfirm(null)
+    setErr(null); setMsg(null); setConfirm(null); setMoved(null)
+    if (!active) return
     void load(); void refreshSidecar()
     return () => { ++requestSeq.current; ++lockRequestSeq.current }
-  }, [load, status?.revision])
+  }, [active, load, status?.revision])
   if (!root) return <div className="caption">먼저 "내 논문"에서 폴더를 여세요.</div>
   const lock = lockObservation?.root === root ? lockObservation.data : undefined
-  const hist: HistoryRow[] = Array.isArray(doc?.snapshots) ? doc!.snapshots : []
+  const hist = doc?.snapshots ?? []
   const depsInfo = preparation?.report
   const act = async () => {
     if (!confirm) return
-    const c = confirm; setConfirm(null); setErr(null); setMsg(null); setLockBusy(true)
+    const c = confirm; setConfirm(null); setErr(null); setMsg(null); setMoved(null); setLockBusy(true)
     const seq = requestSeq.current
     const visit = preparation?.visit
     const mine = (): boolean => seq === requestSeq.current && useProject.getState().root === root && usePrep.getState().dependencies[root]?.visit === visit
@@ -88,17 +100,39 @@ export function TroubleshootSections() {
     } catch (e) { if (mine()) setErr(describeError(e)) }
     finally { if (mine()) setLockBusy(false) }
   }
+  /**
+   * 옮긴 폴더 잠금 풀기 — 확인 창은 main 이 직접 띄운다(Roh C-01). 화면은 확인 값·폴더를 넘기지 않는다.
+   * 취소하면 main 이 sidecar 를 부르지 않고 `cancelled` 로 답한다(L2).
+   */
+  const runMoved = async (resume?: string) => {
+    setErr(null); setMsg(null); setMoved(null); setLockBusy(true)
+    const seq = requestSeq.current
+    const visit = preparation?.visit
+    const mine = (): boolean => seq === requestSeq.current && useProject.getState().root === root && usePrep.getState().dependencies[root]?.visit === visit
+    try {
+      const r = await rpc.upgradeOffline(root, resume)
+      if (!mine()) return
+      setMoved({ root, outcome: recoveryOutcome(r), raw: JSON.stringify(r, null, 2), afterSeq: lockRequestSeq.current })
+      await refresh()
+      if (mine()) await load()
+    } catch (e) {
+      if (!mine()) return
+      if (e instanceof RpcFailure && e.code === 'cancelled') setMoved({ root, outcome: { kind: 'not_confirmed' }, raw: '', afterSeq: lockRequestSeq.current })
+      else setErr(describeError(e))
+    } finally { if (mine()) setLockBusy(false) }
+  }
   const ensureDeps = async () => {
     const seq = requestSeq.current
     const visit = preparation?.visit
     setErr(null); setMsg(null)
     const result = await deps.runDeps(root)
     if (seq !== requestSeq.current || useProject.getState().root !== root || usePrep.getState().dependencies[root]?.visit !== visit) return
-    if (result?.phase === 'ready') { setMsg({ title: COMPLETION.deps_ready, body: '프로젝트 .venv의 import·버전을 확인했어요.' }); await refreshSidecar(); await load() }
+    if (result?.phase === 'ready') { setMsg({ title: COMPLETION.deps_ready, body: DEPS_COPY.readyBody }); await refreshSidecar(); await load() }
   }
   const prepareKordoc = async () => {
     setErr(null); setMsg(null)
     const env = await kordoc.run('kordoc.ensure', { root })
+    if (!activeRef.current || useProject.getState().root !== root) return
     if (env?.ok) { setMsg({ title: COMPLETION.kordoc_ready }); await load() }
     else if (env) setErr(describeError({ code: 'business_rule', message: env.block_reason ?? env.stderr.slice(-300) }))
   }
@@ -107,16 +141,26 @@ export function TroubleshootSections() {
     setLockBusy(true); setLockErr(null); setMsg(null)
     try {
       const observed = await rpc.lockInfo(root, true)
-      if (seq === lockRequestSeq.current) setLockObservation({ root, data: observed })
+      if (seq === lockRequestSeq.current) setLockObservation({ root, data: observed, seq })
     } catch (e) { if (seq === lockRequestSeq.current) setLockErr(describeError(e)) }
     finally { if (seq === lockRequestSeq.current) setLockBusy(false) }
   }
   const canCleanup = lock?.structure === 'ready' && lock.lock_state === 'free' && !!lock.owner
-  const orphans: string[] = doc?.gg?.orphan_files ?? []
+  const canMove = canRecoverMoved(lock)
+  const updateFirst = needsSkillUpdate(lock)
+  // 이어 하기 ID 는 폴더(lock.info)에서 다시 읽는다 — 화면을 다시 열어도 되살아난다(Roh I-02).
+  const pendingId = resumableRecovery(lock)
+  const movedView = moved?.root === root
+    ? { ...moved, view: describeRecovery(moved.outcome, { rechecked: !!lock && !!lockObservation && lockObservation.seq > moved.afterSeq }) }
+    : null
+  const orphans = doc?.orphan_files ?? []
+  const tool = doc?.kordoc
+  const toolUnavailable = tool && 'status' in tool
+  const detectedTool = toolUnavailable ? undefined : tool
   return (
     <div>
       <div className="row" style={{ marginBottom: 'var(--sp-3)' }}>
-        <button className="quiet" disabled={lockBusy} onClick={load}><Icon name="refresh" size={16} /> 다시 진단</button>
+        <button className="quiet" disabled={lockBusy} onClick={() => void load(true)}><Icon name="refresh" size={16} /> 다시 진단</button>
       </div>
       {err && <Feedback kind={err.kind} title={err.title} body={err.action} details={<code>{err.raw}</code>} />}
       {msg && <Feedback kind="completion" title={msg.title} body={msg.body} />}
@@ -131,11 +175,12 @@ export function TroubleshootSections() {
             <tbody>{(depsInfo.dependencies ?? []).map((d: any) => <tr key={d.dist}><td><code>{d.dist}</code></td><td>{d.purpose}</td><td><StatusBadge status={d.status} /></td></tr>)}</tbody>
           </table>
         )}
+        {doc?.legacy_venv === true && <Feedback kind="status" title={DEPS_COPY.legacyVenvTitle} body={DEPS_COPY.legacyVenvBody} />}
         {preparation?.phase === 'blocked' && <Feedback kind="warning" title={preparationFailureTitle(preparation.error)}
           body="쓴 글은 그대로 남아 있어요. 원인을 확인하고 다시 준비해 주세요." details={<code>{preparation.error?.message}</code>} />}
         <div className="row" style={{ marginTop: 'var(--sp-3)' }}>
           <button className="primary" disabled={deps.busy} onClick={ensureDeps}>{deps.busy ? '준비 중…' : '패키지 준비'}</button>
-          <span className="caption">프로젝트 폴더 안 <code>.venv</code>에만 설치해요. 전역 Python은 건드리지 않아요.</span>
+          <span className="caption">{DEPS_COPY.installCaption}</span>
         </div>
         <ProgressPanel busy={deps.busy} phase={deps.phase} elapsedMs={deps.elapsedMs} lines={deps.lines} onCancel={deps.clientId ? deps.cancel : undefined} />
       </Disclosure>
@@ -147,13 +192,24 @@ export function TroubleshootSections() {
         </div>
         {lockBusy && !lock && <div className="caption" role="status" aria-busy="true"><span className="spin" /> {LOCK_COPY.probing}</div>}
         {lockErr && <Feedback kind={lockErr.kind} title={lockErr.title} body={lockErr.action} details={<code>{lockErr.raw}</code>} />}
+        {movedView && <Feedback kind={movedView.view.kind} title={movedView.view.title} body={movedView.view.body}
+          actions={movedView.view.resumeId && !pendingId ? <button disabled={lockBusy} onClick={() => runMoved(movedView.view.resumeId)}>{LOCK_COPY.moveResume}</button> : undefined}
+          details={movedView.view.kind === 'completion' || !movedView.raw ? undefined : <pre>{movedView.raw}</pre>} />}
         {lock && (
           <div>
             <StatusBadge status={lock.lock_state === 'free' ? 'pass' : lock.lock_state === 'busy' ? 'blocked' : 'pending'} label={LOCK_COPY.state[lock.lock_state] ?? lock.lock_state} />
             <p className="caption">{LOCK_COPY.observation}</p>
             <div className="caption">{LOCK_COPY.observedAt}: <time>{lock.observed_at}</time></div>
             {lock.owner && <p><strong>{LOCK_COPY.owner}</strong><br />{LOCK_COPY.ownerBody}</p>}
-            {lock.structure !== 'ready' && <Feedback kind="warning" title={LOCK_COPY.structure[lock.structure] ?? LOCK_COPY.unavailable} body={LOCK_COPY.recovery} />}
+            {pendingId
+              ? <Feedback kind="warning" title={LOCK_COPY.moveResumable} body={LOCK_COPY.moveResumableBody}
+                  actions={<button className="primary" disabled={lockBusy} onClick={() => runMoved(pendingId)}>{LOCK_COPY.moveResume}</button>} />
+              : updateFirst
+              ? <Feedback kind="warning" title={LOCK_COPY.moveUpdate} body={LOCK_COPY.moveUpdateBody} />
+              : canMove
+              ? <Feedback kind="warning" title={LOCK_COPY.moved} body={LOCK_COPY.movedBody}
+                  actions={<button className="primary" disabled={lockBusy} onClick={() => runMoved()}>{LOCK_COPY.moveRecover}</button>} />
+              : lock.structure !== 'ready' && <Feedback kind="warning" title={LOCK_COPY.structure[lock.structure] ?? LOCK_COPY.unavailable} body={LOCK_COPY.recovery} />}
             <div className="row" style={{ marginTop: 'var(--sp-3)' }}>
               <button disabled={lockBusy || lock.structure !== 'ready'} onClick={probe}>{lockBusy ? LOCK_COPY.probing : LOCK_COPY.probe}</button>
               <button className="danger" disabled={lockBusy || !canCleanup} onClick={() => setConfirm({ kind: 'unlock' })}>{LOCK_COPY.cleanup}</button>
@@ -186,18 +242,20 @@ export function TroubleshootSections() {
       </Disclosure>
 
       <Disclosure label="문서 읽기 도구" preset="fix:kordoc">
-        <div className="card-head"><h2>문서 읽기 도구</h2>{doc?.kordoc && !doc.kordoc.error && <StatusBadge status={doc.kordoc.capability_verified ? 'pass' : 'pending'} label={doc.kordoc.installed ? STATUS_LABEL.installed : STATUS_LABEL.missing} />}</div>
-        {doc?.kordoc && !doc.kordoc.error && <div className="caption">{doc.kordoc.cli_path ? <code>{doc.kordoc.cli_path}</code> : '아직 없어요.'} · 캐시 {doc.kordoc.candidates?.some((c: { installed: boolean }) => c.installed) ? '있음' : '없음'}</div>}
+        <div className="card-head"><h2>문서 읽기 도구</h2>{toolUnavailable
+          ? <StatusBadge status="blocked" label={STATUS_LABEL.blocked} />
+          : detectedTool && <StatusBadge status={detectedTool.capability_verified ? 'pass' : 'pending'} label={detectedTool.installed ? STATUS_LABEL.installed : STATUS_LABEL.missing} />}</div>
+        {detectedTool && <div className="caption">{detectedTool.cli_path ? <code>{detectedTool.cli_path}</code> : '아직 없어요.'} · 캐시 {detectedTool.candidates.some(c => c.installed) ? '있음' : '없음'}</div>}
         <div className="row" style={{ marginTop: 'var(--sp-3)' }}>
-          <button disabled={kordoc.busy || !!doc?.kordoc?.cli_path} onClick={prepareKordoc}>{kordoc.busy ? '준비 중…' : '도구 준비'}</button>
+          <button disabled={kordoc.busy || !!detectedTool?.cli_path} onClick={prepareKordoc}>{kordoc.busy ? '준비 중…' : '도구 준비'}</button>
           <span className="caption">{KORDOC_SENTENCE}</span>
         </div>
         <ProgressPanel busy={kordoc.busy} phase={kordoc.phase} elapsedMs={kordoc.elapsedMs} lines={kordoc.lines} onCancel={kordoc.cancel} />
       </Disclosure>
 
-      <Confirm open={confirm?.kind === 'unlock'} title={LOCK_COPY.cleanup} body={<p>{LOCK_COPY.cleanupBody}</p>} confirmLabel={LOCK_COPY.cleanup} danger onConfirm={act} onCancel={() => setConfirm(null)} />
-      <Confirm open={confirm?.kind === 'restore'} title={`${confirm?.rev}번째 기록으로 복원`} body={<p><b>현재 상태를 먼저 저장해요.</b> 그다음 정본만 {confirm?.rev}번째 기록 시점으로 되돌리고 새 기록 번호를 붙여요. 장 파일과 발행물은 그대로예요.</p>} confirmLabel="복원" danger onConfirm={act} onCancel={() => setConfirm(null)} />
-      <Confirm open={confirm?.kind === 'init'} title="빈 정본 만들기" body={<p>이 폴더에 새 정본을 만들어요. 기존 정본이 있으면 만들지 않아요.</p>} onConfirm={act} onCancel={() => setConfirm(null)} />
+      <Confirm open={active && confirm?.kind === 'unlock'} title={LOCK_COPY.cleanup} body={<p>{LOCK_COPY.cleanupBody}</p>} confirmLabel={LOCK_COPY.cleanup} danger onConfirm={act} onCancel={() => setConfirm(null)} />
+      <Confirm open={active && confirm?.kind === 'restore'} title={`${confirm?.rev}번째 기록으로 복원`} body={<p><b>현재 상태를 먼저 저장해요.</b> 그다음 정본만 {confirm?.rev}번째 기록 시점으로 되돌리고 새 기록 번호를 붙여요. 장 파일과 발행물은 그대로예요.</p>} confirmLabel="복원" danger onConfirm={act} onCancel={() => setConfirm(null)} />
+      <Confirm open={active && confirm?.kind === 'init'} title="빈 정본 만들기" body={<p>이 폴더에 새 정본을 만들어요. 기존 정본이 있으면 만들지 않아요.</p>} onConfirm={act} onCancel={() => setConfirm(null)} />
     </div>
   )
 }

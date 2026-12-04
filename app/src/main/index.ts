@@ -6,8 +6,10 @@ import { registerIpc } from './ipc'
 import { QUIT_FLUSH_DELAYS_MS, type ChatService } from './chat/service'
 import type { AccountProbe } from './lanes/accounts'
 import { sweepRelayPlugins } from './chat/claude'
-import { APP_ROOT } from './python'
+import { APP_ROOT, pruneDepsEnvs } from './python'
 import { cleanupRuntime } from './runtime'
+import { kordocSmokePids, stopKordocWork } from './kordocRuntime'
+import { runtimeTarPids } from './kordocRuntimeCore'
 import { installMenu, type MenuAction } from './menu'
 import { LEGACY_USERDATA_NAMES, migrateUserDataDir } from './userdata'
 import { APP_NAME } from '../shared/name'
@@ -266,6 +268,11 @@ else {
     try { sweepRelayPlugins(join(app.getPath('userData'), 'relay')) } catch (error) {
       console.error('[knuaf] relay-plugin sweep', error)
     }
+    // S-01 §3.2: 앱 데이터 의존성 환경은 지금 키 + 직전 1개만 남긴다(스킬·기반 python 이 바뀔 때마다 새 키가 생긴다).
+    // 키 모양 폴더만, 뿌리 안에서만 지운다. 창을 막지 않게 비동기로 돈다.
+    void pruneDepsEnvs().then((removed) => {
+      if (removed.length) console.log('[knuaf] deps env gc', removed)
+    }).catch((error) => console.error('[knuaf] deps env gc', error))
     if (isMac && !app.isPackaged && !hidden) {
       const iconPng = join(APP_ROOT, 'build', 'icon.png')
       if (existsSync(iconPng)) app.dock?.setIcon(nativeImage.createFromPath(iconPng))
@@ -329,7 +336,9 @@ else {
        * 회수 대상은 **우리가 아는 pid** 전부다. 사이드카만 모으면 Codex/Claude 엔진 자식은
        * 목록에 없어서 "고아 0"으로 읽힐 수 있다(검토 RT2-03). 범위를 로그에 그대로 적는다.
        */
-      const knownPids = (): number[] => [...new Set([...sidecar.ownedPids(), ...(chat?.ownedPids() ?? [])])]
+      const knownPids = (): number[] => [...new Set([
+        ...sidecar.ownedPids(), ...(chat?.ownedPids() ?? []), ...runtimeTarPids(), ...kordocSmokePids()
+      ])]
       /**
        * 시험 전용 이음매 — 정리가 마감을 넘기는 상황을 결정적으로 만든다(`KNUAF_E2E_QUIT_STALL=1`).
        * 실제 결함을 재현하려고 앱을 멈추게 하는 대신, 이 스위치가 켜졌을 때만 sidecar 정리를
@@ -350,6 +359,7 @@ else {
       void shutdownWithin([
         task('sidecar.stop', () => stalled ? Promise.withResolvers<void>().promise : sidecar.stopForExit()),
         task('probe.close', () => probe?.close() ?? Promise.resolve()),
+        task('kordoc.stop', stopKordocWork),
         /**
          * 연결 정리가 마감을 넘겼으면 **실패로 승격한다**(검토 RT3 차단). 예전에는 `close()` 가
          * 성공 모양(`void`)을 돌려줘 이 정리가 `done` 으로 집계됐고, 그래서 `needsReclaim=false` —
@@ -368,6 +378,10 @@ else {
       ], SHUTDOWN_DEADLINE_MS).then(async (outcome) => {
         trace(`before-quit#${quitPasses}:shutdown-outcome`, `done=[${outcome.done.join(', ')}] pending=[${outcome.pending.join(', ')}] failed=[${outcome.failed.map((f) => f.name).join(', ')}] elapsedMs=${outcome.elapsedMs}`)
         for (const failure of outcome.failed) console.error('Shutdown failed:', failure.name, codeOf(failure.reason))
+        if (outcome.pending.includes('kordoc.stop')) {
+          trace('task:kordoc.stop:deferred', 'reason=deadline')
+          console.error('[shutdown] kordoc 정리 마감 초과: 다음 시작 때 남은 설치 파일 정리')
+        }
         /**
          * **정착한 실패도 회수 대상이다**(검토 RT2-03). 예전에는 `pending` 이 비었는지만 보고
          * "정리 완료 → app.quit" 으로 갔으므로, sidecar stop 이 실패로 정착해도 회수 시도를

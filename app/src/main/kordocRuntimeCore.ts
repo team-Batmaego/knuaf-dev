@@ -15,6 +15,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { KORDOC_INSTALL_DIR_RE, STAMP, stampState } from './runtimeStore'
 import type { Stamp } from './runtimeStore'
@@ -267,7 +268,8 @@ export interface VerifyDeps {
   execPath: string
   ledger: VerifyLedger
   now: () => number
-  smoke: (execPath: string, dir: string, cli: string) => Promise<void>
+  smoke: (execPath: string, dir: string, cli: string, signal?: AbortSignal) => Promise<void>
+  readonly signal?: AbortSignal
 }
 
 /**
@@ -282,7 +284,10 @@ export function verifyKordocDir(deps: VerifyDeps): Promise<boolean> {
   const running = ledger.inflight.get(dir)
   if (running) return running
   const promise = (async (): Promise<boolean> => {
+    if (deps.signal?.aborted) return false
     const reason = await checkThoroughly(deps).catch((error: unknown) => `확인 중 오류: ${String(error)}`)
+    // 종료 취소는 게시된 설치가 깨졌다는 뜻이 아니다.
+    if (deps.signal?.aborted) return false
     if (reason === null) {
       ledger.passed.add(dir)
       ledger.failed.delete(dir)
@@ -319,7 +324,7 @@ async function checkThoroughly(deps: VerifyDeps): Promise<string | null> {
     return '파일을 읽지 못함'
   }
   try {
-    await deps.smoke(deps.execPath, dir, cli)
+    await deps.smoke(deps.execPath, dir, cli, deps.signal)
   } catch (error) {
     return `돌려 보기 실패: ${error instanceof Error ? error.message : String(error)}`
   }
@@ -332,6 +337,7 @@ async function checkThoroughly(deps: VerifyDeps): Promise<string | null> {
  */
 export async function readyKordocDir(deps: Omit<VerifyDeps, 'dir'> & { root: string }): Promise<string | null> {
   for (const dir of installCandidates(deps.root)) {
+    if (deps.signal?.aborted) return null
     const state = stampState(dir)
     if (state.kind !== 'ok') continue
     const stamp = state.stamp
@@ -370,7 +376,7 @@ export function checkArchive(names: string[], verbose: string[], platform: NodeJ
   }
 }
 
-/** tar 실행 파일 — `runtime.ts` 의 `tarPath` 와 같은 자리(윈도는 System32, 그 밖은 `/usr/bin`). */
+/** 목록·해제에 쓰는 시스템 tar. */
 export function tarPath(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string | null {
   if (platform === 'win32') {
     const p = join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
@@ -379,25 +385,52 @@ export function tarPath(platform: NodeJS.Platform = process.platform, env: NodeJ
   return existsSync('/usr/bin/tar') ? '/usr/bin/tar' : null
 }
 
-/** `tar -tzf`(이름) + `tar -tvzf`(종류) 로 목록만 읽는다. 풀지 않는다. */
-export async function listArchiveEntries(archive: string): Promise<{ names: string[]; verbose: string[] }> {
+const tarChildren = new Set<ReturnType<typeof spawn>>()
+
+export function runtimeTarPids(): number[] {
+  return [...tarChildren].flatMap(child => child.pid && child.exitCode === null && child.signalCode === null ? [child.pid] : [])
+}
+
+/** 취소는 자식을 끊지만 결과는 close 뒤에만 전달한다. 그때부터 아카이브·설치 폴더를 지울 수 있다. */
+export function runRuntimeTar(args: readonly string[], failureCode: string, signal?: AbortSignal): Promise<string> {
+  const cancelled = fail('runtime_cancelled', '사용자가 취소함')
+  if (signal?.aborted) return Promise.reject(cancelled)
   const tar = tarPath()
-  if (!tar) throw fail('runtime_tar_missing', 'tar 실행 파일을 찾지 못함')
-  const run = (flag: string): Promise<string> => {
-    const { promise, resolve, reject } = Promise.withResolvers<string>()
-    const p = spawn(tar, [flag, archive], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-    let out = ''
-    let err = ''
-    p.stdout.on('data', (c) => { out += String(c) })
-    p.stderr.on('data', (c) => { err += String(c) })
-    p.on('error', (e) => reject(fail('runtime_extract_failed', String(e))))
-    // `exit` 를 기다린다 — 자식이 끝난 뒤에만 폴더를 지우거나 풀 수 있다(§4.2).
-    p.on('exit', (code) => code === 0 ? resolve(out) : reject(fail('runtime_archive_rejected', `tar ${flag} exit ${code}: ${err.slice(-400)}`)))
-    return promise
+  if (!tar) return Promise.reject(fail('runtime_tar_missing', 'tar 실행 파일을 찾지 못함'))
+  const { promise, resolve, reject } = Promise.withResolvers<string>()
+  const child = spawn(tar, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  tarChildren.add(child)
+  let out = ''
+  let stderr = ''
+  let failure: Error | undefined
+  const cancel = (): void => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
   }
-  const [plain, verbose] = await Promise.all([run('-tzf'), run('-tvzf')])
+  child.stdout.on('data', (chunk) => { out += String(chunk) })
+  child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-400) })
+  child.on('error', (error) => { failure ??= error })
+  child.once('close', (code, exitSignal) => {
+    tarChildren.delete(child)
+    signal?.removeEventListener('abort', cancel)
+    if (signal?.aborted) reject(cancelled)
+    else if (failure) reject(fail(failureCode, failure.message))
+    else if (code === 0) resolve(out)
+    else reject(fail(failureCode, `tar exit ${code ?? exitSignal}: ${stderr}`))
+  })
+  signal?.addEventListener('abort', cancel, { once: true })
+  return promise
+}
+
+/** 목록 읽기 두 자식이 모두 닫혀야 설치 쪽에서 임시 아카이브를 지울 수 있다. */
+export async function listArchiveEntries(archive: string, signal?: AbortSignal): Promise<{ names: string[]; verbose: string[] }> {
+  const [plain, verbose] = await Promise.allSettled([
+    runRuntimeTar(['-tzf', archive], 'runtime_archive_rejected', signal),
+    runRuntimeTar(['-tvzf', archive], 'runtime_archive_rejected', signal)
+  ])
+  if (plain.status === 'rejected') throw plain.reason
+  if (verbose.status === 'rejected') throw verbose.reason
   const lines = (text: string): string[] => text.split('\n').filter((line) => line.length > 0)
-  return { names: lines(plain), verbose: lines(verbose) }
+  return { names: lines(plain.value), verbose: lines(verbose.value) }
 }
 
 export interface Lock { path: string; token: string }
@@ -554,6 +587,7 @@ export interface CleanupDeps {
   ledger: VerifyLedger
   now: () => number
   pidAlive: (pid: number) => boolean
+  onCleanupError?: (error: unknown) => void
 }
 
 /**
@@ -564,10 +598,12 @@ export interface CleanupDeps {
  * `runtimeStore.cleanupRuntimeAt` 을 안 쓰는 이유: 파이썬 계약은 "도장 있으면 절대 안 지움"이고
  * kordoc 은 "명세와 안 맞으면 24시간 뒤 지움"이라 규칙이 다르다(§4.4, KC-03).
  */
-export function cleanupKordocAt(deps: CleanupDeps): void {
+export async function cleanupKordocAt(deps: CleanupDeps): Promise<void> {
   const lock = acquireLock(deps.root, deps.now(), deps.pidAlive)
   if (!lock) return
   const stopBeat = startLockBeat(lock)
+  const remove = (path: string): Promise<void> =>
+    rm(path, { recursive: true, force: true }).catch((error: unknown) => deps.onCleanupError?.(error))
   try {
     let names: string[]
     try { names = readdirSync(deps.root) } catch { return }
@@ -576,13 +612,13 @@ export function cleanupKordocAt(deps: CleanupDeps): void {
       if (name === LOCK) continue
       const path = join(deps.root, name)
       if (name.startsWith(TEMP_PREFIX)) {
-        try { rmSync(path, { recursive: true, force: true }) } catch { /* 다음 시작에 다시 */ }
+        await remove(path)
         continue
       }
       if (!KORDOC_INSTALL_DIR_RE.test(name)) continue
       const state = stampState(path)
       if (state.kind === 'absent') {
-        try { rmSync(path, { recursive: true, force: true }) } catch { /* 다음 시작에 다시 */ }
+        await remove(path)
         continue
       }
       if (state.kind !== 'ok') continue
@@ -598,7 +634,7 @@ export function cleanupKordocAt(deps: CleanupDeps): void {
         continue
       }
       if (deps.now() - retiredAt < RETIRED_MS || !hasUsable) continue
-      try { rmSync(path, { recursive: true, force: true }) } catch { /* 열려 있으면 다음 시작에 */ }
+      await remove(path)
     }
   } finally {
     stopBeat()
@@ -648,6 +684,7 @@ export interface InstallDeps {
   /** 앱 실행 파일로 `cli.js generate` 를 돌려 본다(§4.3). 자식이 끝난 뒤에 풀린다. */
   smoke: (execPath: string, dir: string, cli: string, signal?: AbortSignal) => Promise<void>
   signal: AbortSignal
+  onCleanupError?: (stage: 'archive' | 'partial', error: unknown) => void
   onEvent?: (event: Progress) => void
 }
 
@@ -665,7 +702,7 @@ function writeStamp(dir: string, stamp: Stamp): void {
  * 이미 쓸 수 있는 설치가 있으면 받지 않고 그 폴더를 돌려준다. 다른 쪽이 잠금을 쥐고 있으면
  * `runtime_locked` 로 끝난다(부르는 쪽은 이번 턴을 건너뛴다).
  *
- * 취소는 단계 사이에서만 확인한다 — 돌려 보기·tar 자식이 끝난 뒤에 폴더를 지운다(§4.2).
+ * 취소는 다운로드·tar·돌려 보기에 전파한다. 자식이 닫힌 뒤에만 폴더를 지운다.
  */
 export async function installKordoc(deps: InstallDeps): Promise<string> {
   const { root, spec, targetKey, target, ledger } = deps
@@ -685,7 +722,8 @@ export async function installKordoc(deps: InstallDeps): Promise<string> {
       execPath: deps.execPath,
       ledger,
       now: deps.now,
-      smoke: deps.smoke
+      smoke: deps.smoke,
+      signal: deps.signal
     })
     if (existing) return existing
     if (deps.signal.aborted) throw fail('runtime_cancelled', '사용자가 취소함')
@@ -731,13 +769,17 @@ export async function installKordoc(deps: InstallDeps): Promise<string> {
     fresh = null
     return dir
   } finally {
-    try { rmSync(temp, { force: true }) } catch { /* 임시 파일 정리는 게시 성공을 뒤집지 않는다 */ }
-    if (fresh) {
-      // 게시 전 실패 — 아무도 못 본 폴더다(자식 프로세스는 각 다리가 끝난 뒤 돌아왔다).
-      try { rmSync(fresh, { recursive: true, force: true }) } catch { /* 미완성 폴더는 다음 시작의 정리가 지운다 */ }
+    // tar·검증 자식이 닫힌 뒤에만 정리한다. 재귀 삭제 중에도 종료 마감이 발화할 수
+    // 있어야 한다. 그때 남은 도장 없는 폴더·임시 파일은 시작 정리가 잠금 아래서 회수한다.
+    try {
+      await rm(temp, { force: true }).catch((error: unknown) => deps.onCleanupError?.('archive', error))
+      if (fresh) {
+        await rm(fresh, { recursive: true, force: true }).catch((error: unknown) => deps.onCleanupError?.('partial', error))
+      }
+    } finally {
+      stopBeat()
+      releaseLock(lock)
     }
-    stopBeat()
-    releaseLock(lock)
   }
 }
 

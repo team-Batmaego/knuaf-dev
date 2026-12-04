@@ -53,9 +53,34 @@ export interface LockInfo {
   owner: Record<string, unknown> | null
   observed_at: string
   recovery_id: string | null
+  /** 규칙집 v0.6.5+: 폴더를 옮기거나 복사해서 생긴 손상으로 보일 때만 true. 옛 판은 키가 없다. */
+  relocation_candidate?: boolean
+  /** 앱 사이드카: 규칙집 `upgrade_offline` 이 승인된 폴더 식별값(expected_identity)을 받는 판(v0.6.6+)일 때만 true — (가2). */
+  relocation_supported?: boolean
 }
 export interface OwnerCleanup extends LockInfo { owner_cleaned: boolean }
+/** `lock.upgrade_offline` 결과 — 규칙집 `gg_lock.upgrade_offline` 의 판정 그대로. `blocked` 는 오류가 아니라 결과로 온다. */
+export interface OfflineRecovery {
+  recovery_id: string | null
+  status: 'completed' | 'already_completed' | 'blocked' | string
+  commit_state: 'committed' | 'not_committed' | 'committed_cleanup_pending' | 'indeterminate' | string
+  reason: string | null
+  receipt_path: string | null
+  preserved_paths: string[]
+  cleanup_errors: unknown[]
+}
 export interface HistoryRow { revision: number; hash: string; request_id: string | null; snapshot_path: string | null; snapshot_ok: boolean | null; current?: boolean }
+export interface TroubleshootFacts {
+  readonly snapshots: readonly HistoryRow[]
+  readonly orphan_files: readonly string[]
+  readonly legacy_venv: boolean
+  readonly kordoc: {
+    readonly installed: boolean
+    readonly cli_path: string | null
+    readonly capability_verified: boolean
+    readonly candidates: readonly { readonly installed: boolean }[]
+  } | { readonly status: 'unavailable'; readonly reason: string }
+}
 export interface SectionRow { id: string; title: string; order: number; path: string; status: string; revision: number; draft_hash: string; draft_hash_ok: boolean; draft_chars?: number; claims: number | null; error?: string }
 /**
  * 뷰어 직접 수정 — `section.edits`(설계 §5, §4-5-3).
@@ -129,7 +154,11 @@ export interface DependencyReport {
   selected_python: string | null
   dependencies: { dist: string; purpose: string; status: string; current: DependencyProbe; venv: DependencyProbe | null }[]
 }
-export interface SidecarInfo { python: string; kind: 'env' | 'venv' | 'managed' | 'bundled' | 'path'; scriptsDir: string; running: boolean }
+/**
+ * `depsVenv`: 사이드카가 실제로 띄워질 때 쓴 앱 데이터 의존성 환경(신뢰 표식이 있는 것, 없으면 빈 문자열).
+ * 호출 인자 `deps_venv` 는 이 값 하나에서 나온다(S-01 설계 3판 §3.3-1·3).
+ */
+export interface SidecarInfo { python: string; kind: 'env' | 'venv' | 'managed' | 'bundled' | 'path'; scriptsDir: string; running: boolean; depsVenv?: string }
 export interface AppInfo {
   version: string; packaged: boolean; logs: string; userData: string; electron: string; node: string
   buildDate: string; buildCommit: string

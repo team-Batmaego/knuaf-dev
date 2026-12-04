@@ -4,11 +4,15 @@
 // 경로·시계·내려받기·압축 풀기·돌려 보기·여유 공간은 모두 인자로 갈아 끼운다.
 // Electron 다리도 같은 VM 로더로 호출한다. 네트워크·자식은 격리하되 시작 작업과 종료 순서는 실제 코드를 쓴다.
 import type { Stats } from 'node:fs'
+import type * as Fs from 'node:fs'
+import type * as FsPromises from 'node:fs/promises'
+import type * as KordocCore from '../src/main/kordocRuntimeCore'
 import { expect, test } from '@playwright/test'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { mock } from 'node:test'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -43,6 +47,7 @@ import {
   type VerifyDeps,
   type VerifyLedger
 } from '../src/main/kordocRuntimeCore'
+import { shutdownWithin } from '../src/main/shutdown'
 
 const TARGET_KEY = 'aarch64-apple-darwin'
 const CLI = 'node_modules/kordoc/dist/cli.js'
@@ -522,7 +527,7 @@ function cleanupDeps(root: string, spec: KordocSpec, ledger: VerifyLedger, over:
   }
 }
 
-test('정리: 도장 없는 폴더·임시 파일만 바로 지우고, 도장 있는 폴더는 안 지운다', () => {
+test('정리: 도장 없는 폴더·임시 파일만 바로 지우고, 도장 있는 폴더는 안 지운다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const incomplete = join(root, installDirName(TARGET_SHA, 2000))
@@ -531,7 +536,7 @@ test('정리: 도장 없는 폴더·임시 파일만 바로 지우고, 도장 �
   const temp = join(root, '.download-4000.tar.gz')
   writeFileSync(temp, 'partial')
 
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger()))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger()))
 
   expect(existsSync(incomplete)).toBe(false)
   expect(existsSync(temp)).toBe(false)
@@ -539,7 +544,7 @@ test('정리: 도장 없는 폴더·임시 파일만 바로 지우고, 도장 �
   expect(existsSync(join(published, RETIRED))).toBe(false)
 })
 
-test('정리: 남이 쥔 잠금이 있으면 아무것도 안 지운다', () => {
+test('정리: 남이 쥔 잠금이 있으면 아무것도 안 지운다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const lock = acquireLock(root, 1000, () => true)
@@ -547,33 +552,33 @@ test('정리: 남이 쥔 잠금이 있으면 아무것도 안 지운다', () => 
   const incomplete = join(root, installDirName(TARGET_SHA, 2000))
   mkdirSync(incomplete, { recursive: true })
 
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => Date.now(), pidAlive: () => true }))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => Date.now(), pidAlive: () => true }))
 
   expect(existsSync(incomplete)).toBe(true)
   expect(existsSync(join(root, '.lock'))).toBe(true)
   if (lock) releaseLock(lock)
 })
 
-test('정리: 명세와 안 맞는 도장 폴더는 .retired 만 찍고 24시간 전엔 안 지운다', () => {
+test('정리: 명세와 안 맞는 도장 폴더는 .retired 만 찍고 24시간 전엔 안 지운다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const stale = makeInstall(root, installDirName(TARGET_SHA, 2000), specOf({ release: 'kordoc-bundle-0' }))
   const day = 24 * 60 * 60 * 1000
 
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day }))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day }))
   expect(existsSync(stale)).toBe(true)
   expect(existsSync(join(stale, RETIRED))).toBe(true)
 
   // 아직 24시간이 안 지났다 — 그대로 둔다.
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day + 1000 }))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day + 1000 }))
   expect(existsSync(stale)).toBe(true)
 
   // 24시간이 지났어도 쓸 수 있는 설치가 없으면 안 지운다(유일한 설치일 수 있다).
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day * 2 }))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { now: () => day * 2 }))
   expect(existsSync(stale)).toBe(true)
 })
 
-test('정리: 24시간이 지나고 쓸 수 있는 설치가 따로 있으면 옛 폴더를 지운다', () => {
+test('정리: 24시간이 지나고 쓸 수 있는 설치가 따로 있으면 옛 폴더를 지운다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const stale = makeInstall(root, installDirName(TARGET_SHA, 2000), specOf({ release: 'kordoc-bundle-0' }))
@@ -582,37 +587,37 @@ test('정리: 24시간이 지나고 쓸 수 있는 설치가 따로 있으면 �
   const day = 24 * 60 * 60 * 1000
   ledger.passed.add(usable) // 이번 실행 확인을 통과한 것으로 둔다.
 
-  cleanupKordocAt(cleanupDeps(root, spec, ledger, { now: () => day }))
+  await cleanupKordocAt(cleanupDeps(root, spec, ledger, { now: () => day }))
   expect(existsSync(stale)).toBe(true)
-  cleanupKordocAt(cleanupDeps(root, spec, ledger, { now: () => day * 2 }))
+  await cleanupKordocAt(cleanupDeps(root, spec, ledger, { now: () => day * 2 }))
   expect(existsSync(stale)).toBe(false)
   expect(existsSync(usable)).toBe(true)
 })
 
-test('정리: 도장을 읽지 못한 폴더는 보존한다', () => {
+test('정리: 도장을 읽지 못한 폴더는 보존한다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const broken = join(root, installDirName(TARGET_SHA, 2000))
   mkdirSync(broken, { recursive: true })
   writeFileSync(join(broken, '.knuaf-runtime.json'), '{ not json', 'utf-8')
 
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger()))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger()))
 
   expect(existsSync(broken)).toBe(true)
 })
 
-test('정리: 개발 빌드는 도장 있는 폴더를 지우지도 .retired 를 찍지도 않는다', () => {
+test('정리: 개발 빌드는 도장 있는 폴더를 지우지도 .retired 를 찍지도 않는다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const stale = makeInstall(root, installDirName(TARGET_SHA, 2000), specOf({ release: 'kordoc-bundle-0' }))
 
-  cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { isDev: true, now: () => 10 * 24 * 60 * 60 * 1000 }))
+  await cleanupKordocAt(cleanupDeps(root, spec, createVerifyLedger(), { isDev: true, now: () => 10 * 24 * 60 * 60 * 1000 }))
 
   expect(existsSync(stale)).toBe(true)
   expect(existsSync(join(stale, RETIRED))).toBe(false)
 })
 
-test('정리: 이미 설치돼 있어도 시작 때 임시 파일 정리를 다시 한다', () => {
+test('정리: 이미 설치돼 있어도 시작 때 임시 파일 정리를 다시 한다', async () => {
   const spec = specOf()
   const root = tmpRoot()
   const installed = makeInstall(root, installDirName(TARGET_SHA, 3000), spec)
@@ -621,7 +626,7 @@ test('정리: 이미 설치돼 있어도 시작 때 임시 파일 정리를 다�
   const temp = join(root, '.download-5000.tar.gz')
   writeFileSync(temp, 'partial')
 
-  cleanupKordocAt(cleanupDeps(root, spec, ledger))
+  await cleanupKordocAt(cleanupDeps(root, spec, ledger))
 
   expect(existsSync(temp)).toBe(false)
   expect(existsSync(installed)).toBe(true)
@@ -694,6 +699,7 @@ function loadAdapter(stubs: Record<string, unknown>, globals: Record<string, unk
   factory((name: string) => Object.hasOwn(stubs, name) ? stubs[name] : realRequire(name), exports, dirname(file))
   return exports as {
     startKordocWork: (delay?: number) => void
+    stopKordocWork: () => Promise<void>
     testSmoke: (exe: string, dir: string, cli: string, signal?: AbortSignal) => Promise<void>
     testWriteHost: (dir: string, spec: KordocSpec, target: KordocTarget) => boolean
     testRemoveHost: (beforeFinalCheck?: () => void) => void
@@ -701,6 +707,91 @@ function loadAdapter(stubs: Record<string, unknown>, globals: Record<string, unk
     testSameFile: (path: string, expected: Stats) => boolean
     testInstall: () => Promise<string>
   }
+}
+
+for (const mode of ['deadline', 'EPERM'] as const) {
+  test(`kordoc shutdown: ${mode} 정리 이월은 완료가 아니고 다음 시작에 제거된다`, async () => {
+    const box = tmpRoot(), root = join(box, 'kordoc'), spec = specOf()
+    const partial = join(root, installDirName(TARGET_SHA, NOW))
+    const extracting = Promise.withResolvers<void>()
+    const releaseDelete = Promise.withResolvers<void>()
+    const denied = Object.assign(new Error('partial directory is busy'), { code: 'EPERM' })
+    const fs: typeof Fs = require('node:fs')
+    const fsp: typeof FsPromises = require('node:fs/promises')
+    const realRm = fsp.rm
+    const realRmSync = fs.rmSync
+    const logs: string[] = []
+    const core: typeof KordocCore = require('../src/main/kordocRuntimeCore')
+    const stubs = {
+      electron: { app: { isPackaged: false }, net: { isOnline: () => false } },
+      './runtime': { runtimeRoot: () => join(box, 'python'), targetTriple: () => TARGET_KEY },
+      './runtimeDownload': {},
+      './diagLog': { ...require('../src/main/diagLog'), diag: (text: string) => logs.push(text) },
+      './kordocRuntimeCore': {
+        ...core,
+        readSpecState: () => ({ kind: 'ok', spec, target: targetOf(spec), targetKey: TARGET_KEY }),
+        installKordoc: (deps: InstallDeps) => core.installKordoc({
+          ...deps, ...installDeps(root, spec, deps.ledger).deps, signal: deps.signal,
+          extract: async (_archive, dir) => {
+            writeFileSync(join(dir, 'partial'), 'extracted bytes')
+            extracting.resolve()
+            await new Promise<void>(resolve => deps.signal.addEventListener('abort', () => resolve(), { once: true }))
+          }
+        })
+      }
+    }
+    const syncDelete = mock.method(fs, 'rmSync', (path: string, options?: Parameters<typeof rmSync>[1]) => {
+      if (path !== partial) return realRmSync(path, options)
+      if (mode === 'deadline') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 180)
+      throw denied
+    })
+    const asyncDelete = mock.method(fsp, 'rm', async (path: string, options?: Parameters<typeof realRm>[1]) => {
+      if (path !== partial) return realRm(path, options)
+      if (mode === 'deadline') await releaseDelete.promise
+      throw denied
+    })
+    const adapter = loadAdapter(stubs)
+    const install = adapter.testInstall().catch((error: unknown) => error)
+    try {
+      await extracting.promise
+      const result = await shutdownWithin([{ name: 'kordoc.stop', start: adapter.stopKordocWork }], mode === 'deadline' ? 30 : 1_000)
+      const classification = { done: [...result.done], pending: [...result.pending], failed: result.failed.map(f => f.name) }
+      const remains = existsSync(partial)
+      console.log(`kordoc shutdown ${mode}: ${result.elapsedMs}ms partial=${remains} ${JSON.stringify(classification)}`)
+      expect(remains).toBe(true)
+      expect(classification).toEqual({
+        done: [], pending: mode === 'deadline' ? ['kordoc.stop'] : [], failed: mode === 'EPERM' ? ['kordoc.stop'] : []
+      })
+      if (mode === 'deadline') {
+        expect(result.elapsedMs).toBeLessThan(180)
+        expect(existsSync(join(root, '.lock')), 'do not release ownership while the delete can still run').toBe(true)
+      } else {
+        expect(result.failed[0]?.reason).toMatchObject({ code: 'runtime_cleanup_deferred' })
+      }
+      releaseDelete.resolve()
+      await install
+      expect(result.done).toEqual([])
+      if (mode === 'deadline') expect(result.failed).toEqual([])
+      expect(logs).toContain('kordoc cleanup partial deferred: EPERM')
+      expect(existsSync(join(root, '.lock'))).toBe(false)
+      syncDelete.mock.restore()
+      asyncDelete.mock.restore()
+      const published = makeInstall(root, installDirName(TARGET_SHA, NOW - 1), spec)
+      // No download or spawned smoke: validate a published receipt stays put during recovery.
+      const next = loadAdapter({ ...stubs, './kordocRuntimeCore': {
+        ...stubs['./kordocRuntimeCore'], readyKordocDir: async () => published
+      } })
+      next.startKordocWork(0)
+      await expect.poll(() => [existsSync(partial), existsSync(join(root, '.lock'))]).toEqual([false, false])
+      expect(existsSync(join(published, '.knuaf-runtime.json'))).toBe(true)
+    } finally {
+      releaseDelete.resolve()
+      await install
+      syncDelete.mock.restore()
+      asyncDelete.mock.restore()
+      fs.rmSync(box, { recursive: true, force: true })
+    }
+  })
 }
 
 test('시작 작업: isOnline 없는 호스트는 받지 않고, 배경 실패는 처리한다', async () => {

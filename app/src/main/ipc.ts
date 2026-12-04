@@ -21,10 +21,13 @@ import type { Sidecar } from './sidecar'
 import type { DependencyReport, Envelope, PreviewPayload, ProjectPeek, RpcResult, WindowInfo } from '../shared/types'
 import type { ModelChoice, Provider } from '../shared/chat'
 import { canonical } from './chat/jobs/isolation'
-import { APP_ROOT, basePython, bundledPython, venvPython, wheelhouseDir } from './python'
+import { agentDepsVenv, APP_ROOT, basePython, bundledPython, depsEnvKey, depsRoot, venvPython, wheelhouseDir } from './python'
+import { acquireEnvLock, discardUnmarked, envPlacement, markReady, readMark, restoreMark, trustedEnv } from './deps-env'
 import { cancelRuntimeInstall, cleanupRuntime, installRuntime, runtimeStatus } from './runtime'
 import { AgentToolLockError, agentApi, findExecutable, skillSource, type AgentCtx, type AgentKind } from './agent'
 import { ChatService, type HandoffSeam } from './chat/service'
+import { ChatImageError, ChatImages } from './chat/images'
+import { reencodeToPng } from './figures/reencode-window'
 import { ClaudeRelayConnection } from './chat/claude'
 import { CodexRelayConnection } from './chat/codex'
 import { subscriptionEnv, type AgentOptions } from './chat/contracts'
@@ -166,6 +169,11 @@ export function registerIpc(
   let openSeq = 0
   /** Published visit survives failed open attempts; openSeq still rejects stale successes. */
   let currentVisit = 0
+  const imageScope = () => currentRoot === null ? null : { root: currentRoot, visit: currentVisit }
+  const chatImages = new ChatImages(imageScope, async ({ bytes }) => {
+    const decoded = await reencodeToPng(bytes, { maxEdge: 160 })
+    return decoded.ok ? `data:image/png;base64,${Buffer.from(decoded.png).toString('base64')}` : null
+  })
   /** renderer clientId → in-flight sidecar request, for `rpc:cancel` and the agent-busy gate. */
   const inflight = new Map<string, { id: string; method: string }>()
   const dependencyFlights = new Map<string, { clientId: string; cancelled: boolean; promise: Promise<RpcResult<Envelope>> }>()
@@ -234,7 +242,8 @@ export function registerIpc(
    * is dropped rather than passed through as argv[0]. `timeout` is clamped so a
    * huge value cannot disable the sidecar's wall-clock kill.
    */
-  const EXECUTABLE_PARAMS = ['base_python', 'node', 'pnpm', 'kordoc'] as const
+  // deps_venv: 실행할 의존성 환경(S-01) — main(Sidecar.call)만 정한다.
+  const EXECUTABLE_PARAMS = ['base_python', 'node', 'pnpm', 'kordoc', 'deps_venv'] as const
   const MAX_TIMEOUT_SECONDS = 1800
   function sanitiseRpcParams(params: Record<string, unknown>): Record<string, unknown> {
     const out = { ...(params ?? {}) }
@@ -258,6 +267,8 @@ export function registerIpc(
     // 확인(`notices.confirm`)도 정본 쓰기라 같은 좁은 문 하나뿐이다.
     if (method === 'notices.choose') return { error: { code: 'invalid_method', message: '알림 선택은 notices:choose 경로만 사용할 수 있어요.' } }
     if (method === 'notices.confirm') return { error: { code: 'invalid_method', message: '알림 확인은 notices:confirm 경로만 사용할 수 있어요.' } }
+    // offline_confirmed=true 는 학생 확인이다 — 화면이 만들 수 없게 main 의 확인 창 경로 하나만 둔다(Roh C-01).
+    if (method === 'lock.upgrade_offline') return { error: { code: 'invalid_method', message: '옮긴 폴더 잠금 풀기는 lock:upgrade-offline 경로만 사용할 수 있어요.' } }
     const w = win()
     const params = sanitiseRpcParams(rawParams)
     const root = typeof params.root === 'string' ? params.root : currentRoot
@@ -324,6 +335,7 @@ export function registerIpc(
       // 남아야 메인의 파일 검사 기준과 화면의 현재 폴더가 어긋나지 않는다. 늦게 성공한 옛
       // 요청(그사이 다른 열기가 시작됨)도 기준을 되돌리지 않는다.
       if (seq === openSeq) { currentRoot = root; currentVisit = seq; dependencyGate = { root, visit: seq, phase: 'checking' } }
+      if (seq === openSeq) chatImages.clear()
       // progress (v0.6.4 2단계): 성공한 전환만 감시 대상을 바꾼다(이전 감시는 닫힌다).
       if (seq === openSeq) progress.follow(root)
       rememberRecent(root)
@@ -691,7 +703,7 @@ export function registerIpc(
     home: app.getPath('home'), appRoot: APP_ROOT, isPackaged: app.isPackaged, resourcesPath: process.resourcesPath,
     supportDir: join(app.getPath('userData'), 'launch'), userData: app.getPath('userData'),
     dryRun: process.env.KNUAF_DRY_LAUNCH === '1',
-    open: (p) => shell.openPath(p), venvPython, bundledPython
+    open: (p) => shell.openPath(p), venvPython, depsVenv: agentDepsVenv, bundledPython
   })
   ipcMain.handle('agent:status', async (_e, root: string | null) => { try { return { result: await agentApi.status(agentCtx(), root ?? currentRoot) } } catch (error) { return { error: { code: error instanceof UpdateSuspendedError ? error.code : 'internal', message: String(error) } } } })
   ipcMain.handle('agent:install-skill', (_e, kind: AgentKind, root: string | null) => {
@@ -725,14 +737,14 @@ export function registerIpc(
     providerOf(company)
     const binary = findExecutable(company === 'free' ? 'codex' : company)
     if (!binary) throw new Error(`${company !== 'claude' ? 'Codex' : 'Claude Code'} 설치가 필요해요. 설치 안내를 열어 주세요.`)
-    // 본대화와 같은 PATH 앞자리(프로젝트 .venv → 번들 CPython) — 담당이 도우미와 같은
+    // 본대화와 같은 PATH 앞자리(앱 데이터 의존성 환경 → 번들 CPython) — 담당이 도우미와 같은
     // 인터프리터를 찾아야 스킬 스크립트가 같은 결과를 낸다.
-    const python = venvPython(currentRoot) ?? bundledPython()
+    const python = venvPython(root) ?? bundledPython()
     return {
       binary,
       root,
       skill: '',
-      env: providerEnv(company, subscriptionEnv(python ? [dirname(python)] : [])),
+      env: providerEnv(company, subscriptionEnv(python ? [dirname(python)] : [], agentDepsVenv(root))),
       openExternal: (url) => shell.openExternal(url)
     }
   }
@@ -778,6 +790,7 @@ export function registerIpc(
   const chat = new ChatService({
     skillSource: () => skillSource(APP_ROOT, app.isPackaged, process.resourcesPath),
     userData: app.getPath('userData'),
+    chatImages,
     /**
      * figures (v0.7 그림 갈래): 통로의 고리 넷을 그대로 넘긴다. 통로를 못 열었으면 `undefined` —
      * 그러면 `ChatService` 는 지금까지와 같은 객체를 쓰고 env 도 손대지 않는다(바이트까지 동일).
@@ -828,8 +841,9 @@ export function registerIpc(
       const node = (envelope.data as { node_path?: unknown } | null | undefined)?.node_path
       return typeof node === 'string' && node ? runtimeFromEnsureEnvelope(envelope, node) : null
     }),
-    // 도우미에게도 프로젝트 .venv 와 번들 인터프리터를 건넨다 — Homebrew 없는 맥에서 막히지 않게.
+    // 도우미에게도 앱 데이터 의존성 환경과 번들 인터프리터를 건넨다 — Homebrew 없는 맥에서 막히지 않게.
     venvPython,
+    depsVenv: agentDepsVenv,
     bundledPython,
     // 전역 기본이 '묻지 않기'면 폴더를 가리지 않는다. 'ask' 로 되돌려도 학생이 권한 카드에서
     // 직접 "이 폴더에서는 계속 허용"을 누른 폴더는 그대로 산다 — 받은 답을 무르지 않는다.
@@ -955,15 +969,29 @@ export function registerIpc(
   // 켜 둔 채 쓰는 학생에게 새 판을 알린다(A1-3) — 켤 때 확인은 아래 한 번, 이후는 30분마다 조용히.
   appUpdates.startRecheck()
   void appUpdates.check()
-  const chatFail = (e: unknown): { error: { code: string; message: string } } => ({ error: { code: e instanceof FreeRelayError ? e.kind : e instanceof UpdateSuspendedError ? e.code : 'chat', message: e instanceof Error ? e.message : String(e) } })
+  const chatFail = (e: unknown): { error: { code: string; message: string } } => ({ error: {
+    code: e instanceof FreeRelayError ? e.kind : e instanceof ChatImageError || e instanceof UpdateSuspendedError ? e.code : 'chat',
+    message: e instanceof Error ? e.message : String(e)
+  } })
   ipcMain.handle('chat:snapshot', (_e, root: string, provider: Provider) => { try { activeMainCompany = providerOf(provider); return { result: chat.snapshot(root, provider) } } catch (e) { return chatFail(e) } })
   ipcMain.handle('chat:draft', (_e, root: string) => { try { return { result: chat.draft(root) } } catch (e) { return chatFail(e) } })
   ipcMain.handle('chat:set-draft', (_e, root: string, text: string, expected?: string) => { try { return { result: chat.setDraft(root, text, expected) } } catch (e) { return chatFail(e) } })
   ipcMain.handle('chat:status', async (_e, root: string, provider: Provider) => { try { return { result: await chat.status(root, provider) } } catch (e) { return chatFail(e) } })
   ipcMain.handle('chat:login', async (_e, root: string, provider: Provider) => { try { await chat.login(root, provider); return { result: true } } catch (e) { return chatFail(e) } })
-  ipcMain.handle('chat:send', async (_e, root: string, provider: Provider, text: string, requestId: string) => {
+  ipcMain.handle('chat:image-scope', imageScope)
+  ipcMain.handle('chat:image-drop', (_e, scope: unknown, path: unknown) => chatImages.fromDrop(scope, path))
+  ipcMain.handle('chat:image-paste', (_e, scope: unknown, bytes: unknown) => chatImages.fromPaste(scope, bytes))
+  ipcMain.handle('chat:image-pick', (_e, scope: unknown) => chatImages.fromPicker(scope, async () => {
+    const w = win()
+    if (!w) return null
+    const picked = await dialog.showOpenDialog(w, { properties: ['openFile'], title: '파일 첨부', defaultPath: currentRoot ?? undefined })
+    return picked.canceled ? null : picked.filePaths[0] ?? null
+  }))
+  ipcMain.handle('chat:image-remove', (_e, id: unknown) => chatImages.drop(id))
+  ipcMain.handle('chat:send', async (_e, root: string, provider: Provider, text: string, requestId: string, imageIds?: unknown) => {
     try {
-      const result = await chat.send(root, provider, text, requestId)
+      const batch = imageIds === undefined ? undefined : chatImages.resolve(root, imageIds)
+      const result = await chat.send(root, provider, text, requestId, batch)
       hideAppDirs(root)   // 첫 전송이 규칙집(.agents·.claude)과 대화 기록(.knuaf-gui)을 만든다
       return { result }
     } catch (e) { return chatFail(e) }
@@ -1060,12 +1088,32 @@ export function registerIpc(
       if (flight.cancelled) sidecar.cancel(id)
     }
     const operation = async (): Promise<RpcResult<Envelope>> => {
-      const params: Record<string, unknown> = { root, base_python: basePython(loadSettings().python_override) }
+      // S-01 §3.2 I-01: 의존성은 앱 데이터 deps/<키>/ 에만 설치한다. 이 경로를 실행에 쓰는 것은 이번 준비 건에
+      // 한정되고, 진단까지 통과한 뒤에야 main 이 표식을 써서 신뢰로 바꾼다. 실패·취소면 표식 없는 그 폴더를 버린다.
+      // 폴더의 옛 .venv 는 보지도 승격하지도 않는다(D1: 준비 카드가 안내만 한다). 앱이 단일 인스턴스라 다른 창과의
+      // 동시 준비는 없고, 같은 창 안에서는 dependencyFlights 가 묶는다.
+      const override = loadSettings().python_override
+      const envRoot = depsRoot(), envKey = depsEnvKey(override), target = join(envRoot, envKey)
+      const params: Record<string, unknown> = { root, base_python: basePython(override), deps_venv: target }
       const wheels = wheelhouseDir()
       if (wheels) { params.find_links = wheels; params.no_index = true }
       let phase: 'checking' | 'installing' | 'verifying' = 'checking'
+      // I-01: 공유 환경을 건드리는 구간(잔해 정리~설치~검증~표식~재시작~실패 정리)은 잠금 하나로 이어진다.
+      // I-03: 이번 작업이 쓴 표식만 회수한다 — 작업 전 표식 원문을 쥐고 있다가 실패·취소 때 그것으로 되돌린다.
+      let release: (() => void) | null = null
+      let priorMark: string | null = null
+      let wroteMark = false
+      // 격리 계약 전제 ①②: 환경 자리가 앱 데이터 밖으로 풀리거나 이 논문 폴더와 겹치면 아무것도 만들거나 지우지 않는다.
+      const requirePlacement = (): void => {
+        const problem = envPlacement(envRoot, envKey, root)
+        if (problem) throw { code: 'deps_env_placement', message: '의존성 환경 자리를 믿을 수 없어 준비하지 않았어요.', data: { problem, target } }
+      }
       try {
         live()
+        requirePlacement()
+        // I-04: 이미 열린 폴더에서 사이드카가 내려가 있으면(고장 환경 등) 진단이 sidecar_down 으로 끝나 복구에 닿지 못한다 —
+        // 먼저 다시 띄운다. 고장 난 앱 환경이면 configure 가 신뢰를 철회하고 기본 실행기로 뜬다.
+        if (!sidecar.status().running) { await sidecar.configure(root, override); live() }
         const before = await sidecar.call<Envelope>('deps.doctor', { root }, onEvent, onId)
         live()
         const report = before.data as DependencyReport | null
@@ -1076,7 +1124,23 @@ export function registerIpc(
           if (dependencyGate && mine()) dependencyGate.phase = 'ready'
           return { result: before }
         }
+        release = await acquireEnvLock(envRoot, { isCancelled: () => flight.cancelled || !mine() })
+        live() // 기다리다 취소·방문 변경이면 여기서 닫힌다(release 는 null — 정리할 것 없음)
+        // 기다리는 사이 다른 폴더의 준비가 같은 환경을 끝냈을 수 있다 — 신뢰 환경이 생겼으면 사이드카를 맞추고 다시 진단한다.
+        requirePlacement()
+        if (trustedEnv(envRoot, envKey, root)) {
+          await sidecar.configure(root, override)
+          live()
+          const again = await sidecar.call<Envelope>('deps.doctor', { root }, onEvent, onId)
+          live()
+          if (again.ok && (again.data as DependencyReport | null)?.ready === true) {
+            if (dependencyGate && mine()) dependencyGate.phase = 'ready'
+            return { result: again }
+          }
+        }
         phase = 'installing'
+        priorMark = readMark(envRoot, envKey)
+        discardUnmarked(envRoot, envKey, root)
         let result = await sidecar.call<Envelope>('deps.ensure', params, onEvent, onId)
         live()
         const offline = wheels ? result : undefined
@@ -1089,23 +1153,48 @@ export function registerIpc(
         if (result.ok) {
           phase = 'verifying'
           onEvent('progress', { phase: 'verifying' })
-          await sidecar.configure(root, loadSettings().python_override)
-          live()
-          const checked = await sidecar.call<Envelope>('deps.doctor', { root }, onEvent, onId)
+          const checked = await sidecar.call<Envelope>('deps.doctor', { root, deps_venv: target }, onEvent, onId)
           live()
           if (!checked.ok || (checked.data as DependencyReport | null)?.ready !== true) {
-            throw { code: 'deps_verify', message: '설치 뒤 프로젝트 .venv 준비 확인에 실패했어요.', data: { installation: result, diagnosis: checked } }
+            throw { code: 'deps_verify', message: '설치 뒤 의존성 환경 준비 확인에 실패했어요.', data: { installation: result, diagnosis: checked } }
+          }
+          requirePlacement()
+          try {
+            markReady(envRoot, envKey, { app: app.getVersion() })
+            wroteMark = true
+          } catch (error) {
+            // 고정 스킬이 KNUAF_DEPS_VENV 를 따르지 않으면(TODO(D-U)) 앱 자리에 환경이 안 생긴다 — 신뢰하지 않고 닫는다.
+            throw { code: 'deps_env_missing', message: '의존성 환경을 앱 자리에 만들지 못했어요.', data: { installation: result, detail: String(error) } }
+          }
+          const switched = await sidecar.configure(root, override) // depsVenv 가 바뀌었으므로 사이드카를 다시 띄운다(§3.3-3)
+          live()
+          // 검토 r2 I-04: 새 환경으로 뜨지 못하면 configure 가 신뢰를 철회하고 기본 실행기로 복구해 **정상 반환**한다.
+          // 그 복구는 "목표 환경으로 전환 완료"가 아니다 — 실제로 쓰는 환경이 목표인지 확인하고, 아니면 실패·정리 경로로 간다.
+          if (switched.depsVenv !== target) {
+            throw { code: 'deps_activate_failed', message: '준비한 환경으로 앱을 다시 시작하지 못했어요. 기본 실행기로 돌아갔어요.',
+              data: { installation: result, active: switched.depsVenv ?? '', target } }
           }
           if (dependencyGate && mine()) dependencyGate.phase = 'ready'
-        } else if (dependencyGate && mine()) dependencyGate.phase = 'blocked'
+        } else {
+          discardUnmarked(envRoot, envKey, root)
+          if (dependencyGate && mine()) dependencyGate.phase = 'blocked'
+        }
         hideAppDirs(root)
         return { result }
       } catch (error) {
+        if (wroteMark) {
+          // I-03: 표식 뒤(재시작 대기·재시작 실패·취소)의 실패 — 이번 작업의 표식을 이전 상태로 되돌리고(처음이면 제거 →
+          // 잔해로 폐기), 사이드카가 반쯤 전환된 채 남지 않게 지금 상태로 다시 맞춘다. 이전 정상 환경은 지우지 않는다.
+          restoreMark(envRoot, envKey, priorMark)
+          if (priorMark === null) discardUnmarked(envRoot, envKey, root)
+          try { await sidecar.configure(currentRoot, override) } catch { /* 되맞춤 실패는 다음 열기·재시도가 다룬다 */ }
+        } else if (phase !== 'checking') discardUnmarked(envRoot, envKey, root)
         if (dependencyGate && mine()) dependencyGate.phase = 'blocked'
         const failure = ipcError(error) as NonNullable<RpcResult['error']>
         return { error: { code: failure.code ?? 'deps_ensure', message: failure.message ?? String(error),
           data: { phase, detail: failure.data } } }
       } finally {
+        release?.()
         inflight.delete(clientId)
         if (dependencyFlights.get(root) === flight) dependencyFlights.delete(root)
       }
@@ -1196,6 +1285,49 @@ export function registerIpc(
     try {
       // 정본·알림 파일 다시 쓰기는 sidecar(규칙집) 몫이다. 앱은 결과 봉투만 그대로 돌려준다.
       return { result: await sidecar.call('notices.choose', { root, identity, value }) }
+    } catch (error) {
+      return { error: ipcError(error) }
+    }
+  })
+
+  /**
+   * 옮긴·복사한 폴더 잠금 풀기(`lock.upgrade_offline`, Roh C-01). 확인을 화면이 위조할 수 없게:
+   * 폴더는 인자로 받지 않고 main 이 아는 열린 폴더만 쓰며, main 이 직접 띄운 확인 창에서 학생이
+   * '잠금 풀기'를 눌렀을 때만 `offline_confirmed: true` 로 sidecar 를 부른다. 받는 인자는 이어 하기 ID 하나다.
+   * 대상이 정말 옮긴 폴더인지·그 ID 가 이 폴더의 활성 복구인지는 sidecar 가 쓰기 잠금 안에서 다시 본다.
+   */
+  const RECOVERY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  ipcMain.handle('lock:upgrade-offline', async (_e, resume: unknown) => {
+    if (resume !== undefined && resume !== null && (typeof resume !== 'string' || !RECOVERY_ID.test(resume))) {
+      return { error: { code: 'invalid_params', message: '이어 하기 복구 ID가 올바르지 않습니다.' } }
+    }
+    const root = currentRoot
+    if (!root) return { error: { code: 'project_mismatch', message: '열린 논문 폴더가 없어요.' } }
+    if (agentBusy(root)) return { error: { code: 'agent_busy', message: AGENT_BUSY_MESSAGE } }
+    // 경로가 같아도 폴더는 바뀔 수 있다(Roh r3 C-01) — 창을 띄우기 전에 실제 폴더 식별값(gg_fs: POSIX
+    // st_dev+st_ino, 윈도 볼륨 일련번호+파일 ID)을 잡아 두고, sidecar 가 쓰기 잠금 안에서 같은 폴더인지 본다.
+    let expectedIdentity: unknown
+    try { expectedIdentity = await sidecar.call('lock.identity', { root }) } catch (error) { return { error: ipcError(error) } }
+    const options = {
+      type: 'warning' as const,
+      buttons: ['취소', '잠금 풀기'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: '옮긴 폴더 잠금 풀기',
+      message: `"${basename(root)}" 폴더의 잠금을 새로 만들까요?`,
+      detail: `${root}\n\n다른 PC나 다른 창(앱·도우미)에서 이 폴더를 열어 두고 편집하고 있지 않을 때만 "잠금 풀기"를 눌러 주세요. 두 곳에서 동시에 쓰면 글이 덮어써질 수 있어요. 쓴 글과 파일은 지우지 않아요.`
+    }
+    const w = win()
+    const { response } = w ? await dialog.showMessageBox(w, options) : await dialog.showMessageBox(options)
+    if (response !== 1) return { error: { code: 'cancelled', message: '잠금 풀기를 취소했어요.' } }
+    if (currentRoot !== root) return { error: { code: 'project_mismatch', message: '열린 논문 폴더가 바뀌어 잠금을 풀지 않았어요.' } }
+    if (agentBusy(root)) return { error: { code: 'agent_busy', message: AGENT_BUSY_MESSAGE } }
+    const params: Record<string, unknown> = { root, offline_confirmed: true }
+    if (typeof resume === 'string') params.resume = resume
+    params.expected_identity = expectedIdentity
+    try {
+      return { result: await sidecar.call('lock.upgrade_offline', params) }
     } catch (error) {
       return { error: ipcError(error) }
     }
